@@ -9,7 +9,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from typing import Any
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -211,6 +211,67 @@ class BaseConnector(ABC):
 
     def resolve_url(self, href: str) -> str:
         return urljoin(self.base_url + "/", href or "")
+
+    def get_catalog_url(self) -> str:
+        return str(self.config.get("catalog_url") or "").strip()
+
+    @staticmethod
+    def build_paginated_url(
+        catalog_url: str,
+        page: int,
+        *,
+        page_param: str = "page",
+        extra_params: dict[str, str] | None = None,
+    ) -> str:
+        parsed = urlparse(catalog_url.strip())
+        pairs = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in ("mpage", page_param.lower(), "results_only")
+        ]
+        if page > 1:
+            pairs.append((page_param, str(page)))
+            if extra_params:
+                for ek, ev in extra_params.items():
+                    pairs.append((ek, ev))
+        return urlunparse(parsed._replace(query=urlencode(pairs)))
+
+    async def fetch_catalog(
+        self,
+        client: httpx.AsyncClient,
+        catalog_url: str | None = None,
+        max_pages: int = 8,
+    ) -> tuple[list[RawListing], int]:
+        """Descarga un catálogo completo paginado (1 sola pasada para todos los kits)."""
+        base_cat = (catalog_url or self.get_catalog_url()).strip()
+        if not base_cat or not hasattr(self, "parse_html"):
+            return [], 0
+
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        pages_fetched = 0
+        limit_pages = max(1, min(int(max_pages or 8), 25))
+
+        for page in range(1, limit_pages + 1):
+            url = self.build_paginated_url(base_cat, page)
+            try:
+                html = await self.fetch_text(client, url)
+            except httpx.HTTPStatusError as exc:
+                if page > 1 and exc.response is not None and exc.response.status_code == 404:
+                    break
+                raise
+            pages_fetched += 1
+            items: list[RawListing] = self.parse_html(html, max_results=200)  # type: ignore[attr-defined]
+            new_cnt = 0
+            for it in items:
+                if it.external_id in seen:
+                    continue
+                seen.add(it.external_id)
+                combined.append(it)
+                new_cnt += 1
+            if new_cnt == 0:
+                break
+        return combined, pages_fetched
 
     @abstractmethod
     async def search(

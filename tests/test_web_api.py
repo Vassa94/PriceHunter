@@ -504,3 +504,72 @@ async def test_store_prober_autodetects_prestashop_and_blocks():
         res_blk = await probe_store_url("https://bloqueada.com.ar")
         assert res_blk["compatible"] is False
         assert "anti-bot" in res_blk["error"].lower() or "cloudflare" in res_blk["error"].lower()
+
+
+async def test_store_full_catalog_mode_pagination_cache_and_local_matching(tmp_path: Path):
+    import json
+    import respx
+    import httpx
+    from pricehunter.connectors.ar_stores import MercadoLibreARConnector, TiendanubeConnector
+    from pricehunter.db.database import Database
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.scanner import ScanService
+
+    db = Database(tmp_path / "cat.db")
+    seed_initial_data(db)
+    cat_url = "https://www.gemu.com.ar/diy-toys/bandai/gundam/?sort_by=price-ascending&mpage=4"
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE stores SET config_json = ? WHERE slug = 'gemu_ar'",
+            (json.dumps({"catalog_url": cat_url, "catalog_max_pages": 5, "catalog_cache_hours": 4}),),
+        )
+        gemu = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gemu_ar'").fetchone())
+
+    page1_html = """
+    <div class="js-item-product" data-product-id="101">
+      <a class="item-link" href="/productos/immortal-justice/">#244 - Immortal Justice Gundam, Bandai Hobby HGCE 1/144</a>
+      <span class="js-price-display">$128.000</span>
+    </div>
+    <div class="js-item-product" data-product-id="102">
+      <a class="item-link" href="/productos/gogg/">#8 - MSN-03 Gogg HGUC Sin stock</a>
+      <span class="js-price-display">$52.000</span>
+    </div>
+    """
+    page2_html = """
+    <div class="js-item-product" data-product-id="103">
+      <a class="item-link" href="/productos/rg-god/">RG 1/144 God Gundam Bandai</a>
+      <span class="js-price-display">$139.000</span>
+    </div>
+    """
+
+    scanner = ScanService(db)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(
+            "https://www.gemu.com.ar/diy-toys/bandai/gundam/",
+            params={"sort_by": "price-ascending", "page": "3", "results_only": "true"},
+        ).mock(return_value=httpx.Response(200, text="<html></html>"))
+        r_p2 = mock.get(
+            "https://www.gemu.com.ar/diy-toys/bandai/gundam/",
+            params={"sort_by": "price-ascending", "page": "2", "results_only": "true"},
+        ).mock(return_value=httpx.Response(200, text=page2_html))
+        r_p1 = mock.get("https://www.gemu.com.ar/diy-toys/bandai/gundam/", params={"sort_by": "price-ascending"}).mock(
+            return_value=httpx.Response(200, text=page1_html)
+        )
+
+        async with httpx.AsyncClient() as client:
+            items1, err1, from_cache1, pages1 = await scanner.get_or_refresh_store_catalog(client, gemu, "JPFans")
+            items2, err2, from_cache2, pages2 = await scanner.get_or_refresh_store_catalog(client, gemu, "JPFans")
+
+    assert err1 is None and err2 is None
+    assert len(items1) == 3 and len(items2) == 3
+    assert from_cache1 is False and pages1 == 3
+    assert from_cache2 is True and pages2 == 0
+    assert r_p1.call_count == 1 and r_p2.call_count == 1
+
+    # Cruce local: encuentra HGCE Immortal Justice (en stock), descarta Gogg (sin stock) y matchea RG God
+    kit_ij = {"name": "HGCE 1/144 Immortal Justice Gundam", "grade": "HG", "required_keywords": ["immortal", "justice"]}
+    hits_ij = MercadoLibreARConnector.match_catalog_for_kit(items1, kit_ij, query_ar="Immortal Justice")
+    assert len(hits_ij) == 1 and hits_ij[0].external_id == "101"
+
+    kit_gogg = {"name": "HGUC 1/144 MSN-03 Gogg", "grade": "HG", "required_keywords": ["gogg"]}
+    assert MercadoLibreARConnector.match_catalog_for_kit(items1, kit_gogg, query_ar="Gogg") == []

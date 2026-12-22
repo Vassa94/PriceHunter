@@ -1045,8 +1045,17 @@ function renderStoresLists() {
           ? `<div class="store-meta" style="color:var(--accent);">Barrido general (${escapeHtml(s.ml_sweep_status.provider || "api")}): <strong>${s.ml_sweep_status.items_count}</strong> listados en caché · ${escapeHtml(fmtRelativeTime(s.ml_sweep_status.fetched_at))}</div>`
           : ""
       }
+      ${
+        s.config_json?.catalog_url
+          ? `<div class="store-meta" style="color:var(--green-text);">Modo Catálogo activo${s.catalog_status ? `: <strong>${s.catalog_status.items_count}</strong> kits (${s.catalog_status.in_stock_count} stock · ${s.catalog_status.pages} pág.) · ${escapeHtml(fmtRelativeTime(s.catalog_status.fetched_at))}` : " (pendiente de cargar)"}</div>`
+          : ""
+      }
       <div class="store-actions">
-        ${s.slug === "mercadolibre_ar" ? `<button type="button" class="btn btn-sm" onclick="configMercadoLibre(${s.id})"><i data-lucide="key-round" class="ic" aria-hidden="true"></i><span>API ML</span></button>` : ""}
+        ${
+          s.slug === "mercadolibre_ar"
+            ? `<button type="button" class="btn btn-sm" onclick="configMercadoLibre(${s.id})"><i data-lucide="key-round" class="ic" aria-hidden="true"></i><span>API ML</span></button>`
+            : `<button type="button" class="btn btn-sm" onclick="configStoreCatalog(${s.id})"><i data-lucide="layers" class="ic" aria-hidden="true"></i><span>${s.config_json?.catalog_url ? "Catálogo ✓" : "Catálogo"}</span></button>`
+        }
         <button type="button" class="btn btn-sm" onclick="testStore(${s.id})">${err ? "Reintentar" : "Probar"}</button>
         <button type="button" class="btn btn-sm btn-icon btn-danger-ghost" onclick="deleteStore(${s.id})" aria-label="Eliminar ${escapeHtml(s.name)}" title="Eliminar tienda"><i data-lucide="trash-2" class="ic" aria-hidden="true"></i></button>
       </div>
@@ -1156,6 +1165,34 @@ window.configMercadoLibre = (id) => {
 
   updateMlModalEstimate();
   document.getElementById("modal-ml-api").showModal();
+};
+
+window.configStoreCatalog = (id) => {
+  const s = cachedStores.find((x) => x.id === id);
+  if (!s) return;
+  const f = document.getElementById("form-store-catalog");
+  const cfg = s.config_json || {};
+  f.reset();
+  f.elements.namedItem("store_id").value = String(id);
+  f.elements.namedItem("catalog_url").value = cfg.catalog_url || "";
+  f.elements.namedItem("catalog_max_pages").value = cfg.catalog_max_pages || 8;
+  f.elements.namedItem("catalog_cache_hours").value = cfg.catalog_cache_hours || 4;
+  document.getElementById("modal-store-catalog-title").textContent = `Catálogo · ${s.name}`;
+  const badge = document.getElementById("store-catalog-badge");
+  if (cfg.catalog_url) {
+    badge.textContent = "Catálogo activo";
+    badge.className = "badge badge-import";
+  } else {
+    badge.textContent = "Búsqueda por kit";
+    badge.className = "badge badge-muted";
+  }
+  const info = document.getElementById("store-catalog-cache-info");
+  if (s.catalog_status && s.catalog_status.fetched_at) {
+    info.textContent = `Última carga: ${s.catalog_status.items_count} productos (${s.catalog_status.in_stock_count} en stock, ${s.catalog_status.pages} páginas) · ${fmtRelativeTime(s.catalog_status.fetched_at)}.`;
+  } else {
+    info.textContent = "Sin caché de catálogo todavía.";
+  }
+  document.getElementById("modal-store-catalog").showModal();
 };
 
 window.deleteStore = async (id) => {
@@ -1940,6 +1977,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("form-store").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
+    const catUrl = String(fd.get("catalog_url") || "").trim();
     const body = {
       name: fd.get("name"),
       slug: fd.get("slug"),
@@ -1949,12 +1987,64 @@ document.addEventListener("DOMContentLoaded", async () => {
       base_url: fd.get("base_url"),
       search_url_template: fd.get("search_url_template") || "",
       supports_free_shipping: fd.get("supports_free_shipping") === "on",
+      config_json: catUrl ? { catalog_url: catUrl, catalog_max_pages: 8, catalog_cache_hours: 4 } : {},
       enabled: true,
     };
     await api("/api/stores", { method: "POST", body: JSON.stringify(body) });
     document.getElementById("modal-store").close();
     toast("Tienda agregada");
     loadStores();
+  });
+
+  async function saveStoreCatalogModal(formEl) {
+    const fd = new FormData(formEl);
+    const storeId = Number(fd.get("store_id"));
+    const catalogUrl = String(fd.get("catalog_url") || "").trim();
+    const cfg = {
+      catalog_url: catalogUrl,
+      catalog_max_pages: Math.max(1, Math.min(25, Number(fd.get("catalog_max_pages") || 8))),
+      catalog_cache_hours: Math.max(1, Math.min(72, Number(fd.get("catalog_cache_hours") || 4))),
+    };
+    await api(`/api/stores/${storeId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ config_json: cfg }),
+    });
+    return { storeId, catalogUrl };
+  }
+
+  document.getElementById("form-store-catalog").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const { catalogUrl } = await saveStoreCatalogModal(e.target);
+    document.getElementById("modal-store-catalog").close();
+    toast(catalogUrl ? "Modo Catálogo guardado" : "Catálogo limpiado (vuelve a búsqueda por kit)");
+    loadStores();
+  });
+
+  document.getElementById("btn-store-catalog-refresh").addEventListener("click", async () => {
+    const form = document.getElementById("form-store-catalog");
+    const btn = document.getElementById("btn-store-catalog-refresh");
+    btn.disabled = true;
+    btn.textContent = "Cargando catálogo...";
+    try {
+      const { storeId, catalogUrl } = await saveStoreCatalogModal(form);
+      if (!catalogUrl) {
+        toast("Pegá primero la URL del catálogo Gundam de esta tienda.");
+        return;
+      }
+      const r = await api(`/api/stores/${storeId}/catalog/refresh`, { method: "POST" });
+      if (r.ok) {
+        await api(`/api/scan?store_id=${storeId}`, { method: "POST" });
+        toast(`Catálogo cargado: ${r.items_count} productos (${r.in_stock_count} stock, ${r.pages} pág.). Cruzando Watchlist...`);
+        document.getElementById("modal-store-catalog").close();
+        loadStores();
+        setTimeout(loadOverview, 2500);
+      } else {
+        toast(`Error cargando catálogo: ${r.error}`);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Cargar catálogo y cruzar ahora";
+    }
   });
 
   ["ml-provider-select", "ml-sweep-mode", "ml-sweep-queries", "ml-sweep-interval"].forEach((id) => {

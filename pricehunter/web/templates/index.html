@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PriceHunter · Radar Gunpla JP ↔ AR</title>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-15" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-15" />
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-16" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-16" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-15" defer></script>
+  <script src="/static/app.js?v={{ version }}-16" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -640,6 +640,9 @@
       <label>URL de búsqueda (se autocompleta al detectar, usar {query})
         <input type="text" name="search_url_template" placeholder="https://www.mitienda.com.ar/search/?q={query}" />
       </label>
+      <label>URL de catálogo completo Gundam (opcional · baja todo 1 vez y cruza en local)
+        <input type="url" name="catalog_url" placeholder="Ej: https://www.gemu.com.ar/diy-toys/bandai/gundam/?sort_by=price-ascending" />
+      </label>
       <label class="toggle-inline">
         <input type="checkbox" name="supports_free_shipping" />
         <span>Ofrece envío internacional gratis</span>
@@ -724,6 +727,37 @@
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-channel').close()">Cancelar</button>
         <button type="submit" class="btn btn-primary" id="btn-save-channel">Crear Canal</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: CONFIGURAR CATÁLOGO COMPLETO POR TIENDA -->
+  <dialog id="modal-store-catalog" class="modal">
+    <form id="form-store-catalog" class="form-grid">
+      <div class="panel-head" style="margin-bottom:0;">
+        <h3 id="modal-store-catalog-title">Modo Catálogo Completo</h3>
+        <span id="store-catalog-badge" class="badge badge-muted">Búsqueda por kit</span>
+      </div>
+      <input type="hidden" name="store_id" />
+      <p class="kit-meta" style="margin:0;">
+        Si esta tienda tiene una categoría con todos sus Gunpla/Model Kits, pegá esa URL acá. PriceHunter descarga el catálogo paginado <strong>1 sola vez</strong>, lo guarda en caché y cruza toda tu Watchlist en local (la IA solo desambigua candidatos reales).
+      </p>
+      <label>URL de categoría / catálogo completo (dejá vacío para volver a búsqueda por kit)
+        <input type="url" name="catalog_url" placeholder="Ej: https://www.gemu.com.ar/diy-toys/bandai/gundam/?sort_by=price-ascending" />
+      </label>
+      <div class="inline-pair">
+        <label>Máx. páginas a recorrer
+          <input type="number" name="catalog_max_pages" min="1" max="25" value="8" />
+        </label>
+        <label>Vigencia caché (horas)
+          <input type="number" name="catalog_cache_hours" min="1" max="72" value="4" />
+        </label>
+      </div>
+      <div id="store-catalog-cache-info" class="kit-meta"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-store-catalog').close()">Cancelar</button>
+        <button type="button" class="btn" id="btn-store-catalog-refresh">Cargar catálogo y cruzar ahora</button>
+        <button type="submit" class="btn btn-primary">Guardar</button>
       </div>
     </form>
   </dialog>

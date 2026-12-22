@@ -566,6 +566,9 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         with db.connect() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM stores ORDER BY region DESC, name ASC").fetchall()]
             sweep_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'ml_sweep_cache'").fetchone()
+            cat_rows = conn.execute(
+                "SELECT key, value_json FROM app_settings WHERE key LIKE 'store_catalog_cache_%'"
+            ).fetchall()
         sweep_meta = None
         if sweep_row:
             try:
@@ -579,6 +582,22 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     }
             except Exception:
                 sweep_meta = None
+
+        catalog_meta_by_store: dict[int, dict[str, Any]] = {}
+        for cr in cat_rows:
+            try:
+                sid = int(str(cr["key"]).replace("store_catalog_cache_", ""))
+                cc = json.loads(cr["value_json"]) or {}
+                if cc.get("fetched_at"):
+                    catalog_meta_by_store[sid] = {
+                        "fetched_at": cc.get("fetched_at"),
+                        "catalog_url": cc.get("catalog_url") or "",
+                        "pages": int(cc.get("pages") or 0),
+                        "items_count": int(cc.get("items_count") or len(cc.get("items") or [])),
+                        "in_stock_count": int(cc.get("in_stock_count") or 0),
+                    }
+            except Exception:
+                continue
 
         for r in rows:
             r["enabled"] = bool(r["enabled"])
@@ -598,6 +617,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             r["config_json"] = masked_cfg
             if r["slug"] == "mercadolibre_ar":
                 r["ml_sweep_status"] = sweep_meta
+            if int(r["id"]) in catalog_meta_by_store:
+                r["catalog_status"] = catalog_meta_by_store[int(r["id"])]
         return rows
 
     @app.post("/api/stores", status_code=201)
@@ -699,6 +720,29 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         q = (req.query or "").strip()
         queries = (q, "gundam", "bandai") if q else ("gundam", "bandai")
         return await probe_store_url(req.url, test_queries=queries)
+
+    @app.post("/api/stores/{store_id}/catalog/refresh")
+    async def refresh_store_catalog(store_id: int):
+        with db.connect() as conn:
+            row = conn.execute("SELECT * FROM stores WHERE id = ?", (store_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Tienda no encontrada")
+        store = dict(row)
+        landed_cfg = db.get_setting("landed_cost")
+        proxy_name = str(landed_cfg.get("proxy_name") or "JPFans")
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            items, err, _, pages = await scanner.get_or_refresh_store_catalog(
+                client, store, proxy_name, force_refresh=True
+            )
+        if err:
+            return {"ok": False, "error": err, "items_count": 0, "in_stock_count": 0, "pages": 0, "sample": []}
+        return {
+            "ok": True,
+            "items_count": len(items),
+            "in_stock_count": sum(1 for i in items if i.in_stock),
+            "pages": pages,
+            "sample": [i.model_dump() for i in items[:5]],
+        }
 
     @app.post("/api/stores/{store_id}/test")
     async def test_store(

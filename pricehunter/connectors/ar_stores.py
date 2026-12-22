@@ -284,12 +284,23 @@ class MercadoLibreARConnector(BaseConnector):
 
         scored: list[tuple[int, float, RawListing]] = []
         for item in catalog:
+            if not item.in_stock:
+                continue
             title_norm = _norm_ml_text(item.title)
             title_words = set(title_norm.split())
 
+            # Reconocer sub-grados de HG (HGUC, HGCE, HGAC, HGBF, HGIBO, HGTWFM) como HG
+            has_grade = bool(
+                grade
+                and (
+                    grade in title_words
+                    or (grade == "hg" and any(w.startswith("hg") and len(w) <= 6 for w in title_words))
+                )
+            )
+
             # Excluir si el título pertenece explícitamente a otro grado distinto
             if grade in {"hg", "rg", "mg", "pg", "sd"}:
-                if any(og in title_words for og in other_grades) and grade not in title_words:
+                if any(og in title_words for og in other_grades) and not has_grade:
                     continue
 
             matched = False
@@ -307,7 +318,7 @@ class MercadoLibreARConnector(BaseConnector):
             if not matched:
                 continue
 
-            if grade and grade in title_words:
+            if has_grade:
                 score += 4
             if "1/144" in kit_name and ("1/144" in title_norm or "1:144" in title_norm or "144" in title_words):
                 score += 2
@@ -611,6 +622,48 @@ class TiendanubeConnector(BaseConnector):
         )
         html = await self.fetch_text(client, url)
         return self.parse_html(html, max_results=max_results)
+
+    async def fetch_catalog(
+        self,
+        client: httpx.AsyncClient,
+        catalog_url: str | None = None,
+        max_pages: int = 8,
+    ) -> tuple[list[RawListing], int]:
+        """Paginación nativa Tiendanube (?page=N&results_only=true), limpiando mpage= si viene en la URL."""
+        base_cat = (catalog_url or self.get_catalog_url()).strip()
+        if not base_cat:
+            return [], 0
+
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        pages_fetched = 0
+        limit_pages = max(1, min(int(max_pages or 8), 25))
+
+        for page in range(1, limit_pages + 1):
+            url = self.build_paginated_url(
+                base_cat,
+                page,
+                page_param="page",
+                extra_params={"results_only": "true"} if page > 1 else None,
+            )
+            try:
+                html = await self.fetch_text(client, url)
+            except httpx.HTTPStatusError as exc:
+                if page > 1 and exc.response is not None and exc.response.status_code == 404:
+                    break
+                raise
+            pages_fetched += 1
+            items = self.parse_html(html, max_results=200)
+            new_cnt = 0
+            for it in items:
+                if it.external_id in seen:
+                    continue
+                seen.add(it.external_id)
+                combined.append(it)
+                new_cnt += 1
+            if new_cnt == 0:
+                break
+        return combined, pages_fetched
 
     def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
         soup = BeautifulSoup(html, "lxml")
