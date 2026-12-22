@@ -810,7 +810,7 @@ window.openKitHistory = async (kitId) => {
   tbody.innerHTML = data.listings.length
     ? data.listings
         .map(
-          (l) => `<tr>
+          (l) => `<tr data-listing-id="${l.id}" data-store-name="${escapeHtml(l.store_name)}" data-region="${escapeHtml(l.store_region || "")}">
             <td><strong>${escapeHtml(shortStoreName(l.store_name))}</strong><div class="muted">${escapeHtml(l.seller_name)} ${l.seller_type === "official_shop" ? '<span class="badge badge-shop">Oficial</span>' : ""}</div></td>
             <td>${escapeHtml(l.title)}</td>
             <td class="r num">${fmtOrig(l.price_original, l.currency)}</td>
@@ -834,26 +834,91 @@ window.openKitHistory = async (kitId) => {
     const jpPts = data.snapshots.filter((s) => s.store_region === "JP");
     const arPts = data.snapshots.filter((s) => s.store_region === "AR");
     const labels = [...new Set(data.snapshots.map((s) => fmtLocalTime(s.captured_at).slice(0, 17)))];
-    const mapSeries = (pts, field) =>
-      labels.map((lbl) => {
+    const mapSeriesWithMeta = (pts, field) => {
+      const values = [];
+      const meta = [];
+      for (const lbl of labels) {
         const match = pts.filter((p) => fmtLocalTime(p.captured_at).slice(0, 17) === lbl);
-        return match.length ? Math.min(...match.map((m) => m[field])) : null;
-      });
+        if (!match.length) {
+          values.push(null);
+          meta.push(null);
+          continue;
+        }
+        const winner = match.reduce((best, cur) => (cur[field] < best[field] ? cur : best), match[0]);
+        values.push(winner[field]);
+        meta.push(winner);
+      }
+      return { values, meta };
+    };
+
+    const jpLanded = mapSeriesWithMeta(jpPts, "price_ars_landed");
+    const jpBase = mapSeriesWithMeta(jpPts, "price_ars_base");
+    const arLocal = mapSeriesWithMeta(arPts, "price_ars_base");
+
+    const focusListingFromPoint = (snap) => {
+      if (!snap) return;
+      let row = snap.listing_id ? tbody.querySelector(`tr[data-listing-id="${snap.listing_id}"]`) : null;
+      if (!row && snap.store_name) {
+        row = Array.from(tbody.querySelectorAll("tr[data-store-name]")).find(
+          (tr) => tr.dataset.storeName === snap.store_name
+        );
+      }
+      if (!row && snap.store_region) {
+        row = tbody.querySelector(`tr[data-region="${snap.store_region}"]`);
+      }
+      if (row) {
+        tbody.querySelectorAll("tr.row-highlight").forEach((r) => r.classList.remove("row-highlight"));
+        row.scrollIntoView({ behavior: "smooth", block: "center" });
+        // Forzar reinicio de animación si se cliquea el mismo punto dos veces
+        void row.offsetWidth;
+        row.classList.add("row-highlight");
+        setTimeout(() => row.classList.remove("row-highlight"), 2400);
+        if (snap.listing_id && Number(row.dataset.listingId) !== Number(snap.listing_id)) {
+          toast(`Registro histórico de ${shortStoreName(snap.store_name)} (${fmtOrig(snap.price_original, snap.currency)}). Mostrando publicación vigente.`);
+        }
+      } else {
+        toast(`Histórico (ya sin stock): ${shortStoreName(snap.store_name)} · ${fmtOrig(snap.price_original, snap.currency)}`);
+      }
+    };
 
     historyChart = new Chart(ctx, {
       type: "line",
       data: {
         labels,
         datasets: [
-          { label: "Mejor JP Landed (ARS)", data: mapSeries(jpPts, "price_ars_landed"), borderColor: "#22c55e", tension: 0.25, spanGaps: true },
-          { label: "Mejor JP Base (ARS)", data: mapSeries(jpPts, "price_ars_base"), borderColor: "#a855f7", borderDash: [4, 4], tension: 0.25, spanGaps: true },
-          { label: "Mejor Local AR (ARS)", data: mapSeries(arPts, "price_ars_base"), borderColor: "#38bdf8", tension: 0.25, spanGaps: true },
+          { label: "Mejor JP Landed (ARS)", data: jpLanded.values, _meta: jpLanded.meta, borderColor: "#22c55e", pointRadius: 4, pointHoverRadius: 7, tension: 0.25, spanGaps: true },
+          { label: "Mejor JP Base (ARS)", data: jpBase.values, _meta: jpBase.meta, borderColor: "#a855f7", borderDash: [4, 4], pointRadius: 4, pointHoverRadius: 7, tension: 0.25, spanGaps: true },
+          { label: "Mejor Local AR (ARS)", data: arLocal.values, _meta: arLocal.meta, borderColor: "#38bdf8", pointRadius: 5, pointHoverRadius: 8, tension: 0.25, spanGaps: true },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: "#e6edf7" } } },
+        interaction: { mode: "nearest", intersect: false, axis: "xy" },
+        onHover: (event, elements) => {
+          const canvas = event?.native?.target;
+          if (canvas) canvas.style.cursor = elements.length ? "pointer" : "default";
+        },
+        onClick: (_event, elements, chart) => {
+          if (!elements.length) return;
+          const { datasetIndex, index } = elements[0];
+          const snap = chart.data.datasets[datasetIndex]?._meta?.[index];
+          focusListingFromPoint(snap);
+        },
+        plugins: {
+          legend: { labels: { color: "#e6edf7" } },
+          tooltip: {
+            callbacks: {
+              afterLabel: (ctxItem) => {
+                const snap = ctxItem.dataset?._meta?.[ctxItem.dataIndex];
+                if (!snap) return "";
+                const store = shortStoreName(snap.store_name || "");
+                const orig = fmtOrig(snap.price_original, snap.currency);
+                return `${store} (${orig}) · Clic para ver abajo`;
+              },
+            },
+          },
+        },
         scales: {
           x: { ticks: { color: "#93a4be" }, grid: { color: "#263450" } },
           y: { ticks: { color: "#93a4be" }, grid: { color: "#263450" } },

@@ -542,10 +542,12 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT p.captured_at, p.price_ars_base, p.price_ars_landed,
-                           p.price_original, p.currency, s.name AS store_name, s.region AS store_region
+                    SELECT p.listing_id, p.captured_at, p.price_ars_base, p.price_ars_landed,
+                           p.price_original, p.currency, s.name AS store_name, s.region AS store_region,
+                           l.title AS listing_title, l.url AS listing_url
                     FROM price_snapshots p
                     JOIN stores s ON s.id = p.store_id
+                    LEFT JOIN listings l ON l.id = p.listing_id
                     WHERE p.kit_id = ?
                     ORDER BY p.captured_at ASC LIMIT 300
                     """,

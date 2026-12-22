@@ -1092,3 +1092,14 @@ html, body {
   .chart-box { height: 200px; }
   .toast { left: 14px; right: 14px; bottom: 14px; text-align: center; }
 }
+
+.data-table tr.row-highlight {
+  animation: rowFlash 2.2s ease-out;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@keyframes rowFlash {
+  0% { background: rgba(56, 189, 248, 0.34); }
+  65% { background: rgba(56, 189, 248, 0.16); }
+  100% { background: transparent; }
+}
