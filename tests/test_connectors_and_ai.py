@@ -540,3 +540,131 @@ def test_non_bandai_official_plamo_kit_passes_heuristics_and_v2_query_cache(tmp_
     plan, src = clf.optimize_search_queries("gurren lagann")
     assert src == "heuristic"
     assert "PLAHO-LUCK" not in plan.official_name
+
+
+def test_listing_identity_memory_reuses_disambiguated_other_kit_across_searches(tmp_path: Path):
+    """Si buscando Barbatos la IA identifica que una publi ambigua era RG Tallgeese EW (o un bootleg),
+    al buscar Tallgeese después se incorpora y valida con 0 llamadas IA y 0 visión."""
+    from unittest.mock import MagicMock, patch
+    from pricehunter.services.scanner import ScanService
+
+    db = Database(tmp_path / "identity_mem.db")
+    db.set_setting("ai", {**db.get_setting("ai"), "enabled": True, "api_key": "fake-key", "only_ambiguous_to_ai": False})
+
+    # Publicaciones ambiguas (el título no menciona Tallgeese ni RG)
+    vague_tallgeese = RawListing(
+        external_id="MLA_TALL_99",
+        title="Figura Gundam Bandai (2544123)",
+        url="https://articulo.mercadolibre.com.ar/MLA-TALL-99",
+        price_original=92000,
+        currency="ARS",
+        seller_name="Hobby AR",
+        seller_type="retail_store",
+    )
+    bootleg_item = RawListing(
+        external_id="MLA_KO_77",
+        title="Model Kit Gundam Barbatos 1/100",
+        url="https://articulo.mercadolibre.com.ar/MLA-KO-77",
+        price_original=55000,
+        currency="ARS",
+        seller_name="Revendedor",
+        seller_type="private_reseller",
+    )
+
+    kit_barbatos = {
+        "id": 10,
+        "name": "MG 1/100 Gundam Barbatos",
+        "grade": "MG",
+        "scale": "1/100",
+        "required_keywords": ["barbatos"],
+        "excluded_keywords": ["hg", "1/144"],
+    }
+    kit_tallgeese = {
+        "id": 20,
+        "name": "RG 1/144 Tallgeese EW",
+        "grade": "RG",
+        "scale": "1/144",
+        "required_keywords": ["tallgeese", "rg"],
+        "excluded_keywords": ["mg", "1/100"],
+    }
+    kit_epyon = {
+        "id": 30,
+        "name": "RG 1/144 Gundam Epyon",
+        "grade": "RG",
+        "scale": "1/144",
+        "required_keywords": ["epyon", "rg"],
+        "excluded_keywords": ["mg"],
+    }
+
+    fake_resp = MagicMock()
+    fake_resp.output_text = json.dumps(
+        {
+            "v": [
+                {
+                    "i": 0,
+                    "m": False,
+                    "b": True,
+                    "c": "new_unbuilt",
+                    "s": "retail_store",
+                    "r": "No es Barbatos, es RG Tallgeese EW",
+                    "img": False,
+                    "k": "RG 1/144 Tallgeese EW",
+                    "g": "RG",
+                },
+                {
+                    "i": 1,
+                    "m": False,
+                    "b": False,
+                    "c": "new_unbuilt",
+                    "s": "private_reseller",
+                    "r": "Copia bootleg no oficial",
+                    "img": False,
+                    "k": "",
+                    "g": "",
+                },
+            ]
+        }
+    )
+    fake_resp.usage = MagicMock(total_tokens=180)
+    fake_client = MagicMock()
+    fake_client.interactions.create.return_value = fake_resp
+
+    with patch("google.genai.Client", return_value=fake_client):
+        clf = AIClassifier(db)
+        # 1) Buscando Barbatos (forzando pasar a IA con kit sin términos obligatorios estrictos en heurística)
+        kit_broad = {**kit_barbatos, "required_keywords": ["gundam"]}
+        out_barb = clf.evaluate_batch(kit_broad, "mercadolibre_ar", "AR", [vague_tallgeese, bootleg_item])
+        assert out_barb[0][1].is_match is False
+        assert out_barb[1][1].is_authentic_bandai is False
+        assert fake_client.interactions.create.call_count == 1
+
+        # 2) El cruce local del catálogo ahora ENCUENTRA vague_tallgeese al buscar Tallgeese usando listing_identities
+        scanner = ScanService(db)
+        ident_map = scanner._get_store_identities_map("mercadolibre_ar")
+        assert ident_map["MLA_TALL_99"]["name"] == "RG 1/144 Tallgeese EW"
+        assert ident_map["MLA_KO_77"]["valid"] is False
+
+        hits_tall = MercadoLibreARConnector.match_catalog_for_kit(
+            [vague_tallgeese, bootleg_item],
+            kit_tallgeese,
+            query_ar="RG Tallgeese",
+            identities=ident_map,
+        )
+        assert len(hits_tall) == 1
+        assert hits_tall[0].external_id == "MLA_TALL_99"
+
+        # 3) Al validar Tallgeese con AIClassifier: se aprueba DIRECTO desde listing_identities (0 llamadas IA extra!)
+        out_tall = clf.evaluate_batch(kit_tallgeese, "mercadolibre_ar", "AR", [vague_tallgeese, bootleg_item])
+        assert out_tall[0][1].is_match is True
+        assert out_tall[0][1].is_authentic_bandai is True
+        assert "Identidad recordada" in out_tall[0][1].reason
+        assert out_tall[1][1].is_match is False
+        assert out_tall[1][1].is_authentic_bandai is False
+        assert fake_client.interactions.create.call_count == 1
+
+        # 4) Al validar Epyon contra las mismas publicaciones: ambas se descartan directo desde memoria (0 llamadas IA!)
+        out_epyon = clf.evaluate_batch(kit_epyon, "mercadolibre_ar", "AR", [vague_tallgeese, bootleg_item])
+        assert out_epyon[0][1].is_match is False
+        assert "Tallgeese" in out_epyon[0][1].reason
+        assert out_epyon[1][1].is_match is False
+        assert fake_client.interactions.create.call_count == 1

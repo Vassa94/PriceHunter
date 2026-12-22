@@ -401,8 +401,13 @@ class MercadoLibreARConnector(BaseConnector):
         kit: dict,
         query_ar: str = "",
         max_results: int = 12,
+        identities: dict[str, dict[str, object]] | None = None,
     ) -> list[RawListing]:
-        """Cruza en local cualquier catálogo/barrido cacheado (AR o JP) contra un kit específico (0 llamadas HTTP)."""
+        """Cruza en local cualquier catálogo/barrido cacheado (AR o JP) contra un kit específico (0 llamadas HTTP).
+
+        Si `identities` contiene la identidad real previamente desambiguada de una publicación (external_id -> {name, grade, valid}),
+        usa ese nombre canónico en lugar del título ambiguo del vendedor (y descarta bootlegs/accesorios ya conocidos).
+        """
         if not catalog:
             return []
 
@@ -449,6 +454,18 @@ class MercadoLibreARConnector(BaseConnector):
             if not item.in_stock:
                 continue
             raw_title = str(item.title or "")
+            if identities and item.external_id in identities:
+                meta = identities[item.external_id]
+                if not meta.get("valid", True):
+                    continue
+                ident_name = str(meta.get("name") or "").strip()
+                ident_grade = str(meta.get("grade") or "").strip()
+                if ident_name:
+                    raw_title = (
+                        f"{ident_grade} {ident_name}"
+                        if ident_grade and ident_grade != "OTHER" and ident_grade.lower() not in ident_name.lower().split()
+                        else ident_name
+                    )
             title_norm = _norm_ml_text(raw_title)
             title_words = set(title_norm.split())
 

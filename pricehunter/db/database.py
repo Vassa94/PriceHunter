@@ -162,6 +162,22 @@ CREATE TABLE IF NOT EXISTS ai_query_cache (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS listing_identities (
+    listing_key TEXT PRIMARY KEY,
+    store_slug TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    raw_title TEXT NOT NULL,
+    identified_name TEXT NOT NULL DEFAULT '',
+    identified_grade TEXT NOT NULL DEFAULT '',
+    is_authentic_official INTEGER NOT NULL DEFAULT 1,
+    condition TEXT NOT NULL DEFAULT 'unknown',
+    seller_type TEXT NOT NULL DEFAULT 'unknown',
+    source TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_identities_store_ext ON listing_identities(store_slug, external_id);
+
 CREATE TABLE IF NOT EXISTS price_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,

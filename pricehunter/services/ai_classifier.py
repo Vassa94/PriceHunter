@@ -141,6 +141,8 @@ class CompactVerdict(BaseModel):
     s: str = Field(description="Vendedor: official_shop|retail_store|private_reseller|unknown.")
     r: str = Field(description="Motivo corto (<=60 chars).")
     img: bool = Field(default=False, description="True solo si el título omite grado/escala pero coincide el modelo y conviene mirar la foto de la caja.")
+    k: str = Field(default="", description="Nombre oficial real del model kit detectado en esta publicación (ej. 'RG 1/144 Tallgeese EW'), incluso si m=false. Vacío si es accesorio/decal/armado/no identificable.")
+    g: str = Field(default="", description="Grado/línea real identificada (HG|RG|MG|PG|SD|FM|EG|30MM|OTHER) o vacío.")
 
 
 class CompactBatchResponse(BaseModel):
@@ -152,10 +154,18 @@ class BoxVisionVerdict(BaseModel):
     b: bool = Field(description="True si el logo de la caja corresponde al fabricante oficial real (Bandai, Sentinel, Good Smile, Kotobukiya, etc., no bootleg).")
     c: str = Field(description="Condición: new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown.")
     r: str = Field(description="Qué dice la caja (ej: 'Caja RG 1/144 Gundam Epyon Bandai' o 'PLAIOBOT Gurren Lagann Sentinel', <=70 chars).")
+    k: str = Field(default="", description="Nombre oficial real del model kit visible en la caja (ej. 'RG 1/144 Tallgeese EW'), aunque m=false.")
+    g: str = Field(default="", description="Grado/línea real visible en la caja (HG|RG|MG|PG|SD|FM|EG|30MM|OTHER) o vacío.")
 
 
 def compute_listing_hash(kit_id: int, store_slug: str, listing: RawListing) -> str:
     raw = f"{kit_id}|{store_slug}|{listing.external_id}|{listing.title.strip().lower()}|{listing.seller_name.strip().lower()}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def compute_identity_key(store_slug: str, listing: RawListing) -> str:
+    """Clave global independiente del kit buscado: identifica una publicación específica para reutilizarla en futuras búsquedas."""
+    raw = f"{store_slug}|{listing.external_id}|{listing.title.strip().lower()}|{(listing.seller_name or '').strip().lower()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
@@ -562,6 +572,132 @@ class AIClassifier:
                 ),
             )
 
+    def _get_identity(self, listing_key: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM listing_identities WHERE listing_key = ?",
+                (listing_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _save_identity(
+        self,
+        store_slug: str,
+        listing: RawListing,
+        *,
+        identified_name: str,
+        identified_grade: str,
+        is_authentic: bool,
+        condition: str,
+        seller_type: str,
+        source: str,
+    ) -> None:
+        clean_name = " ".join((identified_name or "").strip().split())[:140]
+        clean_grade = (identified_grade or "").strip().upper()[:12]
+        # Solo persistir si tenemos identidad real del kit o descarte definitivo (bootleg/armado/accesorio)
+        is_definitive_reject = (not is_authentic) or (condition in ("built", "junk_parts", "accessory_only"))
+        if not clean_name and not is_definitive_reject:
+            return
+        key = compute_identity_key(store_slug, listing)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO listing_identities (
+                    listing_key, store_slug, external_id, raw_title,
+                    identified_name, identified_grade, is_authentic_official,
+                    condition, seller_type, source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(listing_key) DO UPDATE SET
+                    identified_name = CASE WHEN excluded.identified_name != '' THEN excluded.identified_name ELSE listing_identities.identified_name END,
+                    identified_grade = CASE WHEN excluded.identified_grade != '' THEN excluded.identified_grade ELSE listing_identities.identified_grade END,
+                    is_authentic_official = excluded.is_authentic_official,
+                    condition = CASE WHEN excluded.condition != 'unknown' THEN excluded.condition ELSE listing_identities.condition END,
+                    seller_type = CASE WHEN excluded.seller_type != 'unknown' THEN excluded.seller_type ELSE listing_identities.seller_type END,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key,
+                    store_slug,
+                    listing.external_id,
+                    listing.title[:200],
+                    clean_name,
+                    clean_grade,
+                    int(bool(is_authentic)),
+                    condition or "unknown",
+                    seller_type or "unknown",
+                    source[:60],
+                    utcnow_iso(),
+                ),
+            )
+
+    @staticmethod
+    def evaluate_from_identity(
+        kit: dict[str, Any],
+        listing: RawListing,
+        region: str,
+        ident: dict[str, Any],
+    ) -> ListingEvaluation | None:
+        """Resuelve un listado contra cualquier kit usando su identidad previamente reconocida por IA (0 tokens)."""
+        cond = str(ident.get("condition") or "unknown")
+        valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
+        if cond not in valid_c:
+            cond = "unknown"
+        seller_t = str(ident.get("seller_type") or listing.seller_type or "unknown")
+        valid_s = {"official_shop", "retail_store", "private_reseller", "unknown"}
+        if seller_t not in valid_s:
+            seller_t = "unknown"
+
+        if not bool(ident.get("is_authentic_official", 1)):
+            return ListingEvaluation(
+                is_match=False,
+                is_authentic_bandai=False,
+                condition=cond,  # type: ignore[arg-type]
+                seller_type=seller_t,  # type: ignore[arg-type]
+                confidence=0.96,
+                reason="[Identidad recordada] Bootleg / copia no oficial",
+            )
+
+        if cond in ("built", "junk_parts", "accessory_only"):
+            return ListingEvaluation(
+                is_match=False,
+                is_authentic_bandai=True,
+                condition=cond,  # type: ignore[arg-type]
+                seller_type=seller_t,  # type: ignore[arg-type]
+                confidence=0.96,
+                reason=f"[Identidad recordada] Descartado ({cond})",
+            )
+
+        ident_name = str(ident.get("identified_name") or "").strip()
+        ident_grade = str(ident.get("identified_grade") or "").strip()
+        if not ident_name:
+            return None
+
+        # Evaluar determinísticamente el nombre canónico identificado contra el kit objetivo
+        canonical_title = ident_name
+        if ident_grade and ident_grade != "OTHER" and ident_grade.lower() not in ident_name.lower().split():
+            canonical_title = f"{ident_grade} {ident_name}"
+
+        synth = listing.model_copy(update={"title": canonical_title, "condition_hint": cond})
+        heur = heuristic_evaluate(kit, synth, region)
+        if heur.is_match:
+            return ListingEvaluation(
+                is_match=True,
+                is_authentic_bandai=True,
+                condition=(cond if cond != "unknown" else "new_unbuilt"),  # type: ignore[arg-type]
+                seller_type=seller_t,  # type: ignore[arg-type]
+                confidence=0.95,
+                reason=f"[Identidad recordada] {ident_name}"[:140],
+            )
+        return ListingEvaluation(
+            is_match=False,
+            is_authentic_bandai=True,
+            condition=cond,  # type: ignore[arg-type]
+            seller_type=seller_t,  # type: ignore[arg-type]
+            confidence=0.95,
+            reason=f"[Identidad recordada] Es {ident_name} (otro kit)"[:140],
+        )
+
     async def evaluate_kit_cross_store_async(
         self,
         kit: dict[str, Any],
@@ -592,6 +728,16 @@ class AIClassifier:
                 results[idx] = (cached, h)
                 continue
 
+            # 0) Memoria global de identidades ya desambiguadas (evita re-llamar IA/Visión aunque cambie el kit buscado)
+            ident = self._get_identity(compute_identity_key(store["slug"], listing))
+            if ident is not None:
+                from_ident = self.evaluate_from_identity(kit, listing, store["region"], ident)
+                if from_ident is not None:
+                    if kit_id > 0:
+                        self._save_cache(h, kit_id, from_ident, "identity_memory")
+                    results[idx] = (from_ident, h)
+                    continue
+
             heur = heuristic_evaluate(kit, listing, store["region"])
             # 1) Rechazos de alta confianza -> 0 tokens (ahorra ~85% de llamadas)
             if not heur.is_match and heur.confidence >= 0.88:
@@ -599,7 +745,7 @@ class AIClassifier:
                 results[idx] = (heur, h)
                 continue
 
-            # 2) Los candidatos positivos nuevos pasan 1 sola vez por Gemini (luego quedan en ai_cache para siempre)
+            # 2) Los candidatos positivos nuevos pasan 1 sola vez por Gemini (luego quedan en ai_cache + listing_identities)
             pending.append((idx, store, listing, h, heur))
 
         if pending and self._can_call_ai(cfg):
@@ -611,21 +757,42 @@ class AIClassifier:
                         self._save_cache(h, kit_id, heur, "heuristic")
                         results[idx] = (heur, h)
                     continue
-                ai_map, vision_flags, used_model = self._call_gemini_compact_batch(kit, chunk, cfg)
+                ai_map, vision_flags, ident_map, used_model = self._call_gemini_compact_batch(kit, chunk, cfg)
                 for idx, store, listing, h, heur in chunk:
                     ev = ai_map.get(idx, heur)
                     tag = used_model if idx in ai_map else "heuristic_fallback"
+                    ident_name, ident_grade = ident_map.get(idx, ("", ""))
                     vision_attempted_failed = False
                     if self._should_try_box_vision(kit, listing, ev, bool(vision_flags.get(idx))):
                         if self._can_call_ai(self._get_ai_config()):
-                            v_ev, v_model = self._verify_with_box_image(kit, listing, ev, self._get_ai_config())
+                            v_ev, v_model, v_name, v_grade = self._verify_with_box_image(
+                                kit, listing, ev, self._get_ai_config()
+                            )
                             if v_ev is not None:
                                 ev = v_ev
                                 tag = f"{v_model}:vision"
+                                if v_name:
+                                    ident_name = v_name
+                                if v_grade:
+                                    ident_grade = v_grade
                             else:
                                 vision_attempted_failed = True
                     if tag != "heuristic_fallback" and not vision_attempted_failed:
-                        self._save_cache(h, kit_id, ev, tag)
+                        if kit_id > 0:
+                            self._save_cache(h, kit_id, ev, tag)
+                        # Guardar identidad global: sirve tanto si coincidió (m=true) como si era OTRO kit identificado (m=false)
+                        eff_name = ident_name or (str(kit.get("name") or "") if ev.is_match else "")
+                        eff_grade = ident_grade or (str(kit.get("grade") or "") if ev.is_match else "")
+                        self._save_identity(
+                            store["slug"],
+                            listing,
+                            identified_name=eff_name,
+                            identified_grade=eff_grade,
+                            is_authentic=ev.is_authentic_bandai,
+                            condition=ev.condition,
+                            seller_type=ev.seller_type,
+                            source=tag,
+                        )
                     results[idx] = (ev, h)
         else:
             for idx, _, _, h, heur in pending:
@@ -716,8 +883,8 @@ class AIClassifier:
         listing: RawListing,
         base_ev: ListingEvaluation,
         cfg: dict[str, Any],
-    ) -> tuple[ListingEvaluation | None, str]:
-        """Descarga la miniatura de la caja y usa Gemini multimodal para confirmar grado/escala/variante."""
+    ) -> tuple[ListingEvaluation | None, str, str, str]:
+        """Descarga la miniatura de la caja y usa Gemini multimodal para confirmar grado/escala/variante e identidad."""
         try:
             resp = httpx.get(
                 listing.image_url,
@@ -726,7 +893,7 @@ class AIClassifier:
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             if resp.status_code != 200 or not resp.content or len(resp.content) > 4_000_000:
-                return None, ""
+                return None, "", "", ""
             ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
             if ctype not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
                 if listing.image_url.lower().endswith(".png"):
@@ -738,7 +905,7 @@ class AIClassifier:
             img_b64 = base64.b64encode(resp.content).decode("ascii")
         except Exception as exc:
             logger.debug("No se pudo descargar miniatura para visión (%s): %s", listing.image_url, exc)
-            return None, ""
+            return None, "", "", ""
 
         prompt = (
             f"Mirá la foto de la caja/producto del listado '{listing.title}' y determiná si corresponde "
@@ -746,7 +913,8 @@ class AIClassifier:
             "Leé el logo de grado/línea en la caja (RG, HG, MG, PG, SD, EG, PLAIOBOT, MODEROID, HMM, Frame Arms, Gundam Universe, Robot Spirits), "
             "el nombre del modelo, la variante y el logo del fabricante oficial (Bandai, Sentinel, Good Smile, Kotobukiya, etc.).\n"
             "Si es una figura armada (Gundam Universe / Robot Spirits / Riobot / Figma / Revoltech) o un grado/línea/variante diferente, m=false. "
-            "b=true si es producto oficial del fabricante real del kit (false solo si es bootleg/copia)."
+            "b=true si es producto oficial del fabricante real del kit (false solo si es bootleg/copia).\n"
+            "IMPORTANTE: Completá siempre k con el nombre oficial completo del model kit que ves en la caja (ej. 'RG 1/144 Tallgeese EW') aunque m=false, y g con su grado/línea."
         )
         payload = [
             {"type": "image", "mime_type": ctype, "data": img_b64},
@@ -754,7 +922,7 @@ class AIClassifier:
         ]
         text, model_used = self._invoke_with_fallback(payload, BoxVisionVerdict.model_json_schema(), cfg)
         if not text:
-            return None, ""
+            return None, "", "", ""
         try:
             parsed = BoxVisionVerdict.model_validate_json(text)
             valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
@@ -771,17 +939,19 @@ class AIClassifier:
                     reason=f"[Visión caja] {parsed.r}"[:140],
                 ),
                 model_used,
+                (parsed.k or "").strip(),
+                (parsed.g or "").strip().upper(),
             )
         except Exception as exc:
             logger.warning("Error parseando BoxVisionVerdict de Gemini: %s", exc)
-            return None, ""
+            return None, "", "", ""
 
     def _call_gemini_compact_batch(
         self,
         kit: dict[str, Any],
         chunk: list[tuple[int, dict[str, Any], RawListing, str, ListingEvaluation]],
         cfg: dict[str, Any],
-    ) -> tuple[dict[int, ListingEvaluation], dict[int, bool], str]:
+    ) -> tuple[dict[int, ListingEvaluation], dict[int, bool], dict[int, tuple[str, str]], str]:
         """Prompt ultra compacto (sin URLs ni texto repetido) para minimizar tokens por llamada."""
         compact_items = [
             {
@@ -799,12 +969,13 @@ class AIClassifier:
             "Si el título omite grado/escala pero coincide el modelo sin contradecir el grado/línea, poné m=false y img=true para verificar la foto de la caja.\n"
             "m=match exacto(línea/grado/escala/variante), b=fabricante oficial auténtico del kit (Bandai, Sentinel, Good Smile, Kotobukiya, etc.; false SOLO si es bootleg/copia Daban/JMS/KO), "
             "c=new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown (rechazar armados/junk/decals/figuras armadas), "
-            "s=official_shop|retail_store|private_reseller|unknown, img=bool.\n"
+            "s=official_shop|retail_store|private_reseller|unknown, img=bool, "
+            "k=nombre oficial real del model kit que aparece en la publicación (ej. 'RG 1/144 Tallgeese EW') aunque m=false (vacío si es accesorio/ambiguo), g=grado real (HG|RG|MG|PG|SD|FM|EG|OTHER).\n"
             f"Items:{json.dumps(compact_items, ensure_ascii=False, separators=(',', ':'))}"
         )
         text, model_used = self._invoke_with_fallback(prompt, CompactBatchResponse.model_json_schema(), cfg)
         if not text:
-            return {}, {}, model_used
+            return {}, {}, {}, model_used
 
         try:
             parsed = CompactBatchResponse.model_validate_json(text)
@@ -812,6 +983,7 @@ class AIClassifier:
             valid_s = {"official_shop", "retail_store", "private_reseller", "unknown"}
             out: dict[int, ListingEvaluation] = {}
             vision_flags: dict[int, bool] = {}
+            ident_map: dict[int, tuple[str, str]] = {}
             for item in parsed.v:
                 out[item.i] = ListingEvaluation(
                     is_match=item.m,
@@ -822,7 +994,9 @@ class AIClassifier:
                     reason=item.r[:140],
                 )
                 vision_flags[item.i] = bool(item.img)
-            return out, vision_flags, model_used
+                if (item.k or "").strip():
+                    ident_map[item.i] = ((item.k or "").strip(), (item.g or "").strip().upper())
+            return out, vision_flags, ident_map, model_used
         except Exception as exc:
             logger.warning("Error parseando respuesta compacta Gemini: %s", exc)
-            return {}, {}, "heuristic_fallback"
+            return {}, {}, {}, "heuristic_fallback"

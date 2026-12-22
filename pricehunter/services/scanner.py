@@ -200,6 +200,31 @@ class ScanService:
         updated.setdefault("items", [])
         self._save_store_catalog_cache(store_id, updated)
 
+    def _get_store_identities_map(self, store_slug: str) -> dict[str, dict[str, object]]:
+        """Carga las identidades ya desambiguadas por IA para una tienda (external_id -> {name, grade, valid})."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT external_id, identified_name, identified_grade, is_authentic_official, condition
+                FROM listing_identities
+                WHERE store_slug = ?
+                """,
+                (store_slug,),
+            ).fetchall()
+        out: dict[str, dict[str, object]] = {}
+        for r in rows:
+            is_valid = bool(r["is_authentic_official"]) and r["condition"] not in (
+                "built",
+                "junk_parts",
+                "accessory_only",
+            )
+            out[str(r["external_id"])] = {
+                "name": str(r["identified_name"] or ""),
+                "grade": str(r["identified_grade"] or ""),
+                "valid": is_valid,
+            }
+        return out
+
     async def get_or_refresh_store_catalog(
         self,
         client: httpx.AsyncClient,
@@ -568,11 +593,13 @@ class ScanService:
                             continue
 
                         if s_id in store_catalogs:
+                            ident_map = self._get_store_identities_map(store["slug"])
                             matched = MercadoLibreARConnector.match_catalog_for_kit(
                                 store_catalogs[s_id],
                                 kit,
                                 query_ar=queries_ar[0] if queries_ar else "",
                                 max_results=10,
+                                identities=ident_map,
                             )
                             # Consulta puntual SOLO en escaneo individual de 1 kit cuando el barrido parcial no lo trajo ni fue ya consultado
                             if (
@@ -880,8 +907,13 @@ class ScanService:
             if isinstance(connector, MercadoLibreARConnector) and connector.is_sweep_enabled():
                 if cached_ml_items:
                     cache_stores_used += 1
+                    ident_map = self._get_store_identities_map(store["slug"])
                     local_hits = MercadoLibreARConnector.match_catalog_for_kit(
-                        cached_ml_items, virtual, query_ar=plan.query_ar, max_results=8
+                        cached_ml_items,
+                        virtual,
+                        query_ar=plan.query_ar,
+                        max_results=8,
+                        identities=ident_map,
                     )
                     return store, local_hits, None
                 # Sin caché de ML todavía -> no gastar créditos en búsqueda libre
@@ -903,8 +935,13 @@ class ScanService:
 
                 if cat_items:
                     cache_stores_used += 1
+                    ident_map = self._get_store_identities_map(store["slug"])
                     local_hits = MercadoLibreARConnector.match_catalog_for_kit(
-                        cat_items, virtual, query_ar=plan.query_ar, max_results=8
+                        cat_items,
+                        virtual,
+                        query_ar=plan.query_ar,
+                        max_results=8,
+                        identities=ident_map,
                     )
                     if local_hits or is_complete or is_blocked or already_checked or not punctual_fallback:
                         if not local_hits and not is_complete and not is_blocked and not already_checked:
