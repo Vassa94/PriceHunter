@@ -1987,9 +1987,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const btn = document.getElementById("btn-discover");
     const out = document.getElementById("discover-results");
     btn.disabled = true;
-    btn.textContent = punctualFallback ? "Desambiguando..." : "Buscando...";
+    btn.textContent = punctualFallback ? "Buscando en vivo..." : "Buscando...";
     out.classList.remove("hidden");
-    out.innerHTML = `<p class="muted">${punctualFallback ? "Consultando puntualmente las tiendas que no tenían coincidencia en caché global para" : "Consultando MSRP oficial Bandai y cruzando caché global de todas las tiendas activas para"} <strong>${escapeHtml(q)}</strong>...</p>`;
+    out.innerHTML = `<p class="muted">${punctualFallback ? "Consultando en vivo solo las tiendas con caché parcial que no tenían coincidencia para" : "Consultando MSRP oficial Bandai y cruzando caché global de todas las tiendas activas para"} <strong>${escapeHtml(q)}</strong>...</p>`;
     try {
       const data = await api("/api/discover", {
         method: "POST",
@@ -2021,7 +2021,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             )
             .join("") +
           `</tbody></table></div>`
-        : `<p class="muted" style="margin-top:0.75rem;">No se encontraron coincidencias válidas en stock en la caché global para "${escapeHtml(q)}"${data.can_punctual_disambiguate ? ". Si es un modelo específico/raro, tocá <strong>Desambiguar en vivo</strong> para consultar puntualmente las tiendas faltantes." : "."}</p>`;
+        : `<p class="muted" style="margin-top:0.75rem;">No se encontraron coincidencias válidas en stock en la caché global para "${escapeHtml(q)}"${data.can_punctual_disambiguate ? ". Si querés consultar en vivo las tiendas grandes con caché parcial, tocá <strong>Buscar en vivo</strong>." : "."}</p>`;
       const missingNames = Array.isArray(data.missing_store_names) ? data.missing_store_names.map(shortStoreName) : [];
       const missingListTxt = missingNames.length ? missingNames.join(", ") : `${data.missing_stores_count} tiendas parciales`;
       const disambBtn = data.can_punctual_disambiguate
