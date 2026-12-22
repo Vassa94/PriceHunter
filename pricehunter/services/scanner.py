@@ -111,6 +111,50 @@ class ScanService:
     def _save_ml_sweep_cache(self, payload: dict[str, Any]) -> None:
         self.db.set_setting("ml_sweep_cache", payload)
 
+    def _merge_punctual_into_ml_cache(
+        self,
+        store: dict[str, Any],
+        query: str,
+        items: list[RawListing],
+    ) -> None:
+        """Fusiona los resultados de una consulta puntual de ML en ml_sweep_cache y registra caché negativa."""
+        cached = self._load_ml_sweep_cache()
+        existing_raw = cached.get("items") if isinstance(cached.get("items"), list) else []
+        by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for entry in existing_raw:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("external_id") or "")
+            if not eid:
+                continue
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = entry
+        for it in items:
+            dumped = it.model_dump()
+            eid = str(dumped.get("external_id") or "")
+            if not eid:
+                continue
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = dumped
+        merged_items = [by_id[eid] for eid in order]
+        checked = dict(cached.get("punctual_checked") or {})
+        key = self._norm_punctual_key(query)
+        if key:
+            checked[key] = utcnow_iso()
+            if len(checked) > 60:
+                checked = dict(sorted(checked.items(), key=lambda kv: str(kv[1]), reverse=True)[:60])
+        updated = dict(cached)
+        updated.setdefault("fetched_at", utcnow_iso())
+        updated["items"] = merged_items
+        updated["items_count"] = len(merged_items)
+        updated["punctual_checked"] = checked
+        self._save_ml_sweep_cache(updated)
+        if items:
+            self.market_index.ingest_store_items(store, items, is_complete_catalog=False)
+
     def _load_store_catalog_cache(self, store_id: int) -> dict[str, Any]:
         key = f"store_catalog_cache_{int(store_id)}"
         with self.db.connect() as conn:
@@ -494,7 +538,9 @@ class ScanService:
                             timeout=per_store_timeout,
                         )
                         self._mark_store_status(store["id"], "ok", "")
-                        if store["adapter"] != "mercadolibre_ar" and connector.is_global_sweep_enabled():
+                        if store["adapter"] == "mercadolibre_ar":
+                            self._merge_punctual_into_ml_cache(store, query, raw_listings)
+                        elif connector.is_global_sweep_enabled():
                             self._merge_punctual_into_store_cache(int(store["id"]), query, raw_listings)
                         return store, raw_listings, None, True
                     except ConnectorBlockedError as exc:
@@ -616,21 +662,30 @@ class ScanService:
                                 and kit_id is not None
                                 and s_id not in complete_catalog_stores
                                 and s_id not in blocked_stores
-                                and store["adapter"] != "mercadolibre_ar"
                             ):
-                                if store["region"] == "AR":
-                                    query = queries_ar[0]
-                                elif store["adapter"] in english_jp_adapters:
-                                    query = queries_en[0]
+                                if store["adapter"] == "mercadolibre_ar":
+                                    conn_ml = get_connector(store, proxy_name=proxy_name)
+                                    if isinstance(conn_ml, MercadoLibreARConnector) and conn_ml.get_provider() == "serpapi":
+                                        query = queries_ar[0]
+                                        ml_meta = self._load_ml_sweep_cache()
+                                        ml_ttl = max(1.0, float(conn_ml.config.get("sweep_interval_hours") or 12.0))
+                                        if force_refresh or not self._is_punctual_query_cached(ml_meta, query, ml_ttl):
+                                            tasks.append(_fetch_store(client, store, query))
+                                            continue
                                 else:
-                                    query = queries_jp[0]
-                                conn_chk = get_connector(store, proxy_name=proxy_name)
-                                cached_meta = self._load_store_catalog_cache(s_id)
-                                if force_refresh or not self._is_punctual_query_cached(
-                                    cached_meta, query, conn_chk.get_cache_hours()
-                                ):
-                                    tasks.append(_fetch_store(client, store, query))
-                                    continue
+                                    if store["region"] == "AR":
+                                        query = queries_ar[0]
+                                    elif store["adapter"] in english_jp_adapters:
+                                        query = queries_en[0]
+                                    else:
+                                        query = queries_jp[0]
+                                    conn_chk = get_connector(store, proxy_name=proxy_name)
+                                    cached_meta = self._load_store_catalog_cache(s_id)
+                                    if force_refresh or not self._is_punctual_query_cached(
+                                        cached_meta, query, conn_chk.get_cache_hours()
+                                    ):
+                                        tasks.append(_fetch_store(client, store, query))
+                                        continue
 
                             swept_results.append((store, matched, None, s_id in complete_catalog_stores))
                             continue

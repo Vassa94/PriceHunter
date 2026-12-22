@@ -193,6 +193,13 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 ).fetchall()
             ]
             last_run = conn.execute("SELECT * FROM scrape_runs ORDER BY id DESC LIMIT 1").fetchone()
+            last_completed = conn.execute(
+                "SELECT finished_at FROM scrape_runs WHERE status = 'completed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            scanned_kit_ids = {
+                int(r["kit_id"])
+                for r in conn.execute("SELECT DISTINCT kit_id FROM listings").fetchall()
+            }
 
         if official_only:
             listings_rows = [x for x in listings_rows if x["seller_type"] == "official_shop"]
@@ -223,7 +230,10 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     jp_vs_msrp_pct = round((jp_equiv / msrp_jpy - 1.0) * 100)
 
             verdict = "sin_datos"
-            verdict_label = "Pendiente de escaneo"
+            was_scanned = (int(k["id"]) in scanned_kit_ids) or bool(
+                last_completed and last_completed["finished_at"] and str(k.get("created_at") or "") <= str(last_completed["finished_at"])
+            )
+            verdict_label = "Sin stock actual" if was_scanned else "Pendiente de escaneo"
             savings_vs_ar = None
             savings_ars = None
             if best_jp and best_ar:
