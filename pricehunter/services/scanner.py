@@ -207,18 +207,26 @@ class ScanService:
 
         provider = connector.get_provider()
         sweep_queries = connector.get_sweep_queries()
+        sweep_pages = connector.get_sweep_pages() if provider == "serpapi" else 1
+        serpapi_filters = str(connector.config.get("serpapi_filters") or "").strip()
+        serpapi_sort = str(connector.config.get("serpapi_sort") or "").strip()
         interval_hours = max(1.0, float(connector.config.get("sweep_interval_hours") or 12.0))
 
         cached = self._load_ml_sweep_cache()
         if not force_refresh and cached.get("fetched_at") and cached.get("items"):
             same_provider = cached.get("provider") == provider
             same_queries = cached.get("queries") == sweep_queries
+            same_opts = (
+                int(cached.get("pages") or 1) == sweep_pages
+                and str(cached.get("filters") or "") == serpapi_filters
+                and str(cached.get("sort") or "") == serpapi_sort
+            )
             try:
                 fetched_dt = datetime.fromisoformat(str(cached["fetched_at"]).replace("Z", "+00:00"))
                 age_hours = (datetime.now(timezone.utc) - fetched_dt).total_seconds() / 3600.0
             except Exception:
                 age_hours = 9999.0
-            if same_provider and same_queries and age_hours < interval_hours:
+            if same_provider and same_queries and same_opts and age_hours < interval_hours:
                 raw_items = [RawListing(**x) for x in cached["items"]]
                 logger.info(
                     "ML Barrido General: reutilizando caché de %.1fh (%d publicaciones, 0 créditos)",
@@ -228,7 +236,7 @@ class ScanService:
                 return raw_items, None, True
 
         try:
-            per_sweep_timeout = 110.0 if provider == "apify" else 65.0
+            per_sweep_timeout = 110.0 if provider == "apify" else 85.0
             items = await asyncio.wait_for(
                 connector.sweep_catalog(client, sweep_queries=sweep_queries, max_per_query=48),
                 timeout=per_sweep_timeout,
@@ -238,6 +246,9 @@ class ScanService:
                     "fetched_at": utcnow_iso(),
                     "provider": provider,
                     "queries": sweep_queries,
+                    "pages": sweep_pages,
+                    "filters": serpapi_filters,
+                    "sort": serpapi_sort,
                     "items_count": len(items),
                     "items": [i.model_dump() for i in items],
                 }
@@ -355,7 +366,7 @@ class ScanService:
                             else:
                                 ml_sweep_catalogs[s_id] = catalog
                             if not from_cache:
-                                stores_queried += len(conn_ml.get_sweep_queries())
+                                stores_queried += len(conn_ml.get_sweep_queries()) * conn_ml.get_sweep_pages()
                         continue
 
                     conn_st = get_connector(store, proxy_name=proxy_name)

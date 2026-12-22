@@ -73,7 +73,116 @@ class MercadoLibreARConnector(BaseConnector):
                 return cleaned[:6]
         return list(self.DEFAULT_SWEEP_QUERIES)
 
-    async def _search_serpapi(self, client: httpx.AsyncClient, query: str, max_results: int = 48) -> list[RawListing]:
+    def get_sweep_pages(self) -> int:
+        try:
+            return max(1, min(int(self.config.get("sweep_pages") or 1), 5))
+        except (TypeError, ValueError):
+            return 1
+
+    @staticmethod
+    def parse_ml_filter_url(raw_url: str) -> dict[str, str]:
+        """Extrae query, orden y filtros SerpApi (category, ITEM_CONDITION, SHIPPING_ORIGIN, PriceRange, BRAND) desde una URL de listado.mercadolibre.com.ar."""
+        url = (raw_url or "").strip()
+        if not url:
+            return {}
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(url)
+        path = unquote(parsed.path or "").strip("/")
+        frag = unquote(parsed.fragment or "")
+
+        segments = [s for s in path.split("/") if s]
+        filters: list[str] = []
+        seen_keys: set[str] = set()
+
+        def _add_filter(key: str, val: str) -> None:
+            k = key.strip()
+            v = val.strip()
+            if k and v and k.lower() not in seen_keys:
+                seen_keys.add(k.lower())
+                filters.append(f"{k}:{v}")
+
+        # Categorías conocidas por slug de ruta en ML Argentina
+        slug_categories = {
+            "juegos-juguetes": "MLA1132",
+            "munecos-figuras-accion": "MLA432988",
+            "juguetes-construccion": "MLA432992",
+            "modelismo": "MLA3937",
+        }
+        query_seg = ""
+        for seg in segments:
+            low = seg.lower()
+            if low in slug_categories:
+                _add_filter("category", slug_categories[low])
+                continue
+            if low == "nuevo":
+                _add_filter("ITEM_CONDITION", "2230284")
+                continue
+            if low == "usado":
+                _add_filter("ITEM_CONDITION", "2230581")
+                continue
+            query_seg = seg
+
+        # Separar la query base de los tokens _FilterKey_Value
+        sort_val = ""
+        clean_query = ""
+        if query_seg:
+            parts = query_seg.split("_")
+            clean_query = parts[0].replace("-", " ").strip()
+            tokens = parts[1:]
+            idx = 0
+            while idx < len(tokens):
+                tok = tokens[idx]
+                nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+                if tok == "OrderId":
+                    if nxt.upper() == "PRICE":
+                        sort_val = "price_asc"
+                    elif nxt.upper() in ("PRICE*DESC", "PRICE_DESC"):
+                        sort_val = "price_desc"
+                    idx += 2
+                    continue
+                if tok == "PriceRange" and nxt:
+                    _add_filter("PriceRange", nxt)
+                    idx += 2
+                    continue
+                if tok in ("SHIPPING*ORIGIN", "SHIPPING_ORIGIN") and nxt:
+                    _add_filter("SHIPPING_ORIGIN", nxt)
+                    idx += 2
+                    continue
+                if tok in ("ITEM*CONDITION", "ITEM_CONDITION") and nxt:
+                    _add_filter("ITEM_CONDITION", nxt)
+                    idx += 2
+                    continue
+                if tok == "BRAND" and nxt:
+                    _add_filter("BRAND", nxt)
+                    idx += 2
+                    continue
+                if tok.lower() == "category" and nxt:
+                    _add_filter("category", nxt)
+                    idx += 2
+                    continue
+                if tok == "NoIndex":
+                    idx += 2
+                    continue
+                idx += 1
+
+        # Fallback por fragmento #applied_filter_id=...
+        if "ITEM_CONDITION" in frag and "2230284" in frag:
+            _add_filter("ITEM_CONDITION", "2230284")
+
+        return {
+            "query": clean_query,
+            "serpapi_sort": sort_val,
+            "serpapi_filters": ",".join(filters),
+        }
+
+    async def _search_serpapi(
+        self,
+        client: httpx.AsyncClient,
+        query: str,
+        max_results: int = 48,
+        start: int = 0,
+    ) -> list[RawListing]:
         api_key = str(self.config.get("serpapi_key") or "").strip()
         if not api_key:
             return []
@@ -86,6 +195,11 @@ class MercadoLibreARConnector(BaseConnector):
         sort_val = str(self.config.get("serpapi_sort") or "").strip()
         if sort_val:
             params["sort"] = sort_val
+        filters_val = str(self.config.get("serpapi_filters") or "").strip()
+        if filters_val:
+            params["filters"] = filters_val
+        if start > 0:
+            params["start"] = str(int(start))
         resp = await client.get(
             "https://serpapi.com/search.json",
             params=params,
@@ -222,25 +336,36 @@ class MercadoLibreARConnector(BaseConnector):
         seen: set[str] = set()
         last_exc: Exception | None = None
 
+        pages = self.get_sweep_pages() if provider == "serpapi" else 1
         for sq in queries:
-            try:
-                if provider == "serpapi":
-                    batch = await self._search_serpapi(client, sq, max_results=max_per_query)
-                elif provider == "apify":
-                    batch = await self._search_apify(client, sq, max_results=max_per_query)
-                else:
-                    batch = []
-            except ConnectorBlockedError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                continue
+            for page_idx in range(pages):
+                try:
+                    if provider == "serpapi":
+                        batch = await self._search_serpapi(
+                            client,
+                            sq,
+                            max_results=max_per_query,
+                            start=page_idx * 48,
+                        )
+                    elif provider == "apify":
+                        batch = await self._search_apify(client, sq, max_results=max_per_query)
+                    else:
+                        batch = []
+                except ConnectorBlockedError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    break
 
-            for item in batch:
-                if item.external_id in seen:
-                    continue
-                seen.add(item.external_id)
-                combined.append(item)
+                new_cnt = 0
+                for item in batch:
+                    if item.external_id in seen:
+                        continue
+                    seen.add(item.external_id)
+                    combined.append(item)
+                    new_cnt += 1
+                if len(batch) < 35 or new_cnt == 0:
+                    break
 
         if not combined and last_exc is not None:
             raise last_exc

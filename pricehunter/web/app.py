@@ -721,6 +721,15 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         queries = (q, "gundam", "bandai") if q else ("gundam", "bandai")
         return await probe_store_url(req.url, test_queries=queries)
 
+    @app.post("/api/stores/ml-parse-url")
+    async def api_parse_ml_url(req: StoreProbeRequest):
+        from pricehunter.connectors.ar_stores import MercadoLibreARConnector
+
+        parsed = MercadoLibreARConnector.parse_ml_filter_url(req.url)
+        if not parsed.get("query") and not parsed.get("serpapi_filters") and not parsed.get("serpapi_sort"):
+            raise HTTPException(status_code=400, detail="No se reconocieron filtros ni búsqueda en esa URL de Mercado Libre.")
+        return parsed
+
     @app.post("/api/stores/{store_id}/catalog/refresh")
     async def refresh_store_catalog(store_id: int):
         with db.connect() as conn:

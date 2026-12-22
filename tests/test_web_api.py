@@ -573,3 +573,73 @@ async def test_store_full_catalog_mode_pagination_cache_and_local_matching(tmp_p
 
     kit_gogg = {"name": "HGUC 1/144 MSN-03 Gogg", "grade": "HG", "required_keywords": ["gogg"]}
     assert MercadoLibreARConnector.match_catalog_for_kit(items1, kit_gogg, query_ar="Gogg") == []
+
+
+async def test_ml_filter_url_parser_and_serpapi_pagination(tmp_path: Path):
+    import json
+    import respx
+    import httpx
+    from pricehunter.connectors.ar_stores import MercadoLibreARConnector
+
+    user_url = (
+        "https://listado.mercadolibre.com.ar/juegos-juguetes/nuevo/"
+        "gundam_OrderId_PRICE_PriceRange_40000ARS-0ARS_NoIndex_True_SHIPPING*ORIGIN_10215068"
+        "?sb=all_mercadolibre#applied_filter_id%3DITEM_CONDITION"
+    )
+    parsed = MercadoLibreARConnector.parse_ml_filter_url(user_url)
+    assert parsed["query"] == "gundam"
+    assert parsed["serpapi_sort"] == "price_asc"
+    flts = set(parsed["serpapi_filters"].split(","))
+    assert flts == {
+        "category:MLA1132",
+        "ITEM_CONDITION:2230284",
+        "PriceRange:40000ARS-0ARS",
+        "SHIPPING_ORIGIN:10215068",
+    }
+
+    # También verificar vía endpoint REST /api/stores/ml-parse-url
+    with _make_client(tmp_path) as client:
+        r = client.post("/api/stores/ml-parse-url", json={"url": user_url})
+        assert r.status_code == 200
+        assert r.json()["serpapi_sort"] == "price_asc"
+
+    # Verificar que sweep_catalog con sweep_pages=2 envía filters + start=48 en página 2
+    ml = MercadoLibreARConnector(
+        {
+            "slug": "mercadolibre_ar",
+            "name": "ML AR",
+            "region": "AR",
+            "currency": "ARS",
+            "base_url": "https://www.mercadolibre.com.ar",
+            "config_json": json.dumps(
+                {
+                    "provider": "serpapi",
+                    "serpapi_key": "fake-key",
+                    "sweep_mode": True,
+                    "sweep_queries": ["gundam"],
+                    "sweep_pages": 2,
+                    "serpapi_sort": "price_asc",
+                    "serpapi_filters": parsed["serpapi_filters"],
+                }
+            ),
+        }
+    )
+    p1_items = [
+        {"product_id": f"MLA{i}", "title": f"Bandai Gunpla {i}", "link": f"https://ml/MLA{i}", "price": {"extracted": 45000 + i * 100}}
+        for i in range(40)
+    ]
+    p2_items = [
+        {"product_id": "MLA999", "title": "Bandai RG Gundam Epyon", "link": "https://ml/MLA999", "price": {"extracted": 145000}}
+    ]
+    with respx.mock(assert_all_called=False) as mock:
+        r2 = mock.get("https://serpapi.com/search.json", params={"start": "48"}).mock(
+            return_value=httpx.Response(200, json={"organic_results": p2_items})
+        )
+        r1 = mock.get("https://serpapi.com/search.json").mock(
+            return_value=httpx.Response(200, json={"organic_results": p1_items})
+        )
+        async with httpx.AsyncClient() as client:
+            combined = await ml.sweep_catalog(client)
+    assert len(combined) == 41
+    assert r1.call_count == 1 and r2.call_count == 1
+    assert "PriceRange%3A40000ARS-0ARS" in str(r1.calls[0].request.url) or "PriceRange:40000ARS-0ARS" in str(r1.calls[0].request.url)

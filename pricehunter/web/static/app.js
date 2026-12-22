@@ -1112,9 +1112,11 @@ function updateMlModalEstimate() {
       .map((x) => x.trim())
       .filter(Boolean).length
   );
+  const pages = prov === "serpapi" ? Math.max(1, Math.min(5, Number(f.elements.namedItem("sweep_pages")?.value || 1))) : 1;
   const intervalH = Math.max(1, Number(f.elements.namedItem("sweep_interval_hours").value || 12));
   const sweepsPerDay = Math.min(3, Math.max(0.2, 24 / intervalH));
-  const monthly = Math.round(qCount * sweepsPerDay * 30);
+  const creditsPerSweep = qCount * pages;
+  const monthly = Math.round(creditsPerSweep * sweepsPerDay * 30);
 
   if (prov === "none") {
     est.textContent = "Mercado Libre quedará pausado hasta que elijas un proveedor.";
@@ -1122,7 +1124,8 @@ function updateMlModalEstimate() {
     est.textContent = `Sin barrido general: consultará 1 vez por cada kit activo de tu Watchlist en cada escaneo.`;
   } else if (prov === "serpapi") {
     const ok = monthly <= 250;
-    est.innerHTML = `Consumo estimado: <strong>${qCount} búsquedas × ${sweepsPerDay.toFixed(1)}/día ≈ ${monthly}/250 consultas/mes</strong> — <span style="color:${ok ? "var(--green-text)" : "var(--orange-text)"};">${ok ? "entra 100% gratis en SerpApi" : "supera 250/mes (subí el intervalo o bajá queries)"}</span>.`;
+    const maxItems = creditsPerSweep * 48;
+    est.innerHTML = `Consumo estimado: <strong>${qCount} búsq. × ${pages} pág. (hasta ${maxItems} ítems) × ${sweepsPerDay.toFixed(1)}/día ≈ ${monthly}/250 consultas/mes</strong> — <span style="color:${ok ? "var(--green-text)" : "var(--orange-text)"};">${ok ? "entra 100% gratis en SerpApi" : "supera 250/mes (subí el intervalo o bajá páginas/queries)"}</span>.`;
   } else {
     est.innerHTML = `Consumo estimado con Barrido General: <strong>${qCount} corridas × ${sweepsPerDay.toFixed(1)}/día ≈ ${monthly} corridas/mes</strong> en Apify.`;
   }
@@ -1142,8 +1145,12 @@ window.configMercadoLibre = (id) => {
     ? cfg.sweep_queries.join(", ")
     : "bandai gunpla, gundam model kit, bandai rg hg";
   f.elements.namedItem("sweep_queries").value = sq;
+  if (f.elements.namedItem("sweep_pages")) f.elements.namedItem("sweep_pages").value = cfg.sweep_pages ?? 1;
+  if (f.elements.namedItem("serpapi_filters")) f.elements.namedItem("serpapi_filters").value = cfg.serpapi_filters || "";
   f.elements.namedItem("sweep_interval_hours").value = cfg.sweep_interval_hours ?? 12;
   f.elements.namedItem("serpapi_sort").value = cfg.serpapi_sort || "";
+  const urlInp = document.getElementById("ml-filter-url-input");
+  if (urlInp) urlInp.value = "";
 
   const badge = document.getElementById("ml-key-badge");
   if (cfg.has_serpapi_key) {
@@ -2047,11 +2054,40 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  ["ml-provider-select", "ml-sweep-mode", "ml-sweep-queries", "ml-sweep-interval"].forEach((id) => {
+  ["ml-provider-select", "ml-sweep-mode", "ml-sweep-queries", "ml-sweep-pages", "ml-sweep-interval"].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("input", updateMlModalEstimate);
     el.addEventListener("change", updateMlModalEstimate);
+  });
+
+  document.getElementById("btn-ml-preset-gunpla").addEventListener("click", () => {
+    const f = document.getElementById("form-ml-api");
+    f.elements.namedItem("provider").value = "serpapi";
+    f.elements.namedItem("sweep_mode").checked = true;
+    f.elements.namedItem("sweep_queries").value = "gundam";
+    f.elements.namedItem("sweep_pages").value = "3";
+    f.elements.namedItem("serpapi_sort").value = "price_asc";
+    f.elements.namedItem("serpapi_filters").value =
+      "category:MLA1132,ITEM_CONDITION:2230284,SHIPPING_ORIGIN:10215068,PriceRange:40000ARS-0ARS";
+    f.elements.namedItem("sweep_interval_hours").value = "12";
+    updateMlModalEstimate();
+    toast("Preset Gunpla AR ≥ $40k aplicado (3 páginas = hasta 144 resultados por 3 créditos)");
+  });
+
+  document.getElementById("btn-ml-parse-url").addEventListener("click", async () => {
+    const f = document.getElementById("form-ml-api");
+    const rawUrl = String(document.getElementById("ml-filter-url-input").value || "").trim();
+    if (!rawUrl) {
+      toast("Pegá primero una URL de listado.mercadolibre.com.ar");
+      return;
+    }
+    const parsed = await api("/api/stores/ml-parse-url", { method: "POST", body: JSON.stringify({ url: rawUrl }) });
+    if (parsed.query) f.elements.namedItem("sweep_queries").value = parsed.query;
+    if (parsed.serpapi_sort) f.elements.namedItem("serpapi_sort").value = parsed.serpapi_sort;
+    if (parsed.serpapi_filters) f.elements.namedItem("serpapi_filters").value = parsed.serpapi_filters;
+    updateMlModalEstimate();
+    toast("Filtros y orden importados desde la URL de Mercado Libre");
   });
 
   async function saveMlModalConfig(formEl) {
@@ -2066,8 +2102,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       provider,
       sweep_mode: fd.get("sweep_mode") === "on",
       sweep_queries: queries.length ? queries : ["bandai gunpla", "gundam model kit", "bandai rg hg"],
+      sweep_pages: Math.max(1, Math.min(5, Number(fd.get("sweep_pages") || 1))),
       sweep_interval_hours: Math.max(1, Number(fd.get("sweep_interval_hours") || 12)),
       serpapi_sort: String(fd.get("serpapi_sort") || ""),
+      serpapi_filters: String(fd.get("serpapi_filters") || "").trim(),
     };
     const serpKey = String(fd.get("serpapi_key") || "").trim();
     const apifyTok = String(fd.get("apify_token") || "").trim();
