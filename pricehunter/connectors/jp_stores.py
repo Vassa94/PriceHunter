@@ -368,6 +368,10 @@ class AmazonJPConnector(BaseConnector):
             if self.search_url_template
             else f"{self.base_url}/-/en/s?k={quote_plus(query)}"
         )
+        # Si la tienda tiene activado "Solo vendedores oficiales", filtrar directo a vendido por Amazon.co.jp (evita revendedores a +100% MSRP)
+        if self.official_sellers_only and "emi=" not in url:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}emi=AN1VRQENFRJN5"
         html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9,ja;q=0.8"})
         return self.parse_html(html, max_results=max_results)
 

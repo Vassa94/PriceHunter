@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS kits (
     queries_ar TEXT NOT NULL DEFAULT '[]',
     required_keywords TEXT NOT NULL DEFAULT '[]',
     excluded_keywords TEXT NOT NULL DEFAULT '[]',
+    jan_code TEXT NOT NULL DEFAULT '',
     target_ars_local REAL,
     notes TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -333,6 +334,8 @@ class Database:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(kits)").fetchall()}
             if "queries_ar" not in cols:
                 conn.execute("ALTER TABLE kits ADD COLUMN queries_ar TEXT NOT NULL DEFAULT '[]'")
+            if "jan_code" not in cols:
+                conn.execute("ALTER TABLE kits ADD COLUMN jan_code TEXT NOT NULL DEFAULT ''")
             now = utcnow_iso()
             for key, default_val in DEFAULT_SETTINGS.items():
                 conn.execute(

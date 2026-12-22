@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import statistics
 import tempfile
@@ -373,6 +374,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         q_ar = payload.queries_ar
         req_kw = payload.required_keywords
         exc_kw = payload.excluded_keywords
+        jan_code = re.sub(r"[^0-9]", "", str(payload.jan_code or ""))[:13]
         grade = payload.grade
         scale = payload.scale
         box_tier = payload.box_tier
@@ -386,6 +388,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             q_ar = q_ar or [plan.query_ar]
             req_kw = req_kw or plan.required_keywords
             exc_kw = exc_kw or plan.excluded_keywords
+            if not jan_code and plan.jan_code:
+                jan_code = re.sub(r"[^0-9]", "", str(plan.jan_code))[:13]
 
         try:
             with db.connect() as conn:
@@ -394,8 +398,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     INSERT INTO kits (
                         name, grade, scale, mold_year, msrp_jpy, box_tier,
                         queries_jp, queries_en, queries_ar, required_keywords, excluded_keywords,
-                        target_ars_local, notes, enabled, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        jan_code, target_ars_local, notes, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         payload.name.strip(),
@@ -409,6 +413,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                         json.dumps(q_ar, ensure_ascii=False),
                         json.dumps(req_kw, ensure_ascii=False),
                         json.dumps(exc_kw, ensure_ascii=False),
+                        jan_code,
                         payload.target_ars_local,
                         payload.notes,
                         int(payload.enabled),
@@ -503,7 +508,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 UPDATE kits SET
                     name = ?, grade = ?, scale = ?, mold_year = ?, msrp_jpy = ?,
                     box_tier = ?, queries_jp = ?, queries_en = ?, queries_ar = ?, required_keywords = ?,
-                    excluded_keywords = ?, target_ars_local = ?, notes = ?,
+                    excluded_keywords = ?, jan_code = ?, target_ars_local = ?, notes = ?,
                     enabled = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -519,6 +524,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     json.dumps(payload.queries_ar, ensure_ascii=False),
                     json.dumps(payload.required_keywords, ensure_ascii=False),
                     json.dumps(payload.excluded_keywords, ensure_ascii=False),
+                    re.sub(r"[^0-9]", "", str(payload.jan_code or ""))[:13],
                     payload.target_ars_local,
                     payload.notes,
                     int(payload.enabled),

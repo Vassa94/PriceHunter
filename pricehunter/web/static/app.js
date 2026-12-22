@@ -764,6 +764,9 @@ window.openEditKit = (id) => {
   if (f.elements.namedItem("target_ars_local")) {
     f.elements.namedItem("target_ars_local").value = kit.target_ars_local ?? "";
   }
+  if (f.elements.namedItem("jan_code")) {
+    f.elements.namedItem("jan_code").value = kit.jan_code || "";
+  }
   f.elements.namedItem("queries_jp").value = (kit.queries_jp || []).join(", ");
   f.elements.namedItem("queries_en").value = (kit.queries_en || []).join(", ");
   f.elements.namedItem("queries_ar").value = (kit.queries_ar || []).join(", ");
@@ -2076,6 +2079,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         queries_ar: [p.query_ar],
         required_keywords: p.required_keywords,
         excluded_keywords: p.excluded_keywords,
+        jan_code: p.jan_code || "",
         initial_listings: initialListings,
         enabled: true,
       }),
@@ -2110,6 +2114,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     f.elements.namedItem("queries_ar").value = p.query_ar;
     f.elements.namedItem("required_keywords").value = (p.required_keywords || []).join(", ");
     f.elements.namedItem("excluded_keywords").value = (p.excluded_keywords || []).join(", ");
+    if (f.elements.namedItem("jan_code") && p.jan_code) {
+      f.elements.namedItem("jan_code").value = p.jan_code;
+    }
     if (res.official_msrp && res.official_msrp.msrp_jpy) {
       document.getElementById("kit-msrp-input").value = res.official_msrp.msrp_jpy;
     }
@@ -2260,6 +2267,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       queries_ar: splitCsv(fd.get("queries_ar")),
       required_keywords: splitCsv(fd.get("required_keywords")),
       excluded_keywords: splitCsv(fd.get("excluded_keywords")),
+      jan_code: String(fd.get("jan_code") || "").replace(/[^0-9]/g, "").slice(0, 13),
       target_ars_local: fd.get("target_ars_local") ? Number(fd.get("target_ars_local")) : null,
       notes: fd.get("notes") || "",
       enabled: prevKit ? Boolean(prevKit.enabled) : true,
@@ -2524,6 +2532,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("sim-custom-ship").value = "";
     runSimulation();
   });
+
+  const consPresetBtn = document.getElementById("btn-landed-preset-cons");
+  if (consPresetBtn) {
+    consPresetBtn.addEventListener("click", () => {
+      const f = document.getElementById("landed-settings-form");
+      if (!f) return;
+      f.elements.namedItem("fx_mode").value = "mep";
+      f.elements.namedItem("payment_spread_pct").value = "5";
+      f.elements.namedItem("shipping_mode").value = "consolidated";
+      f.elements.namedItem("ship_cons_small").value = "16";
+      f.elements.namedItem("ship_cons_medium").value = "22";
+      f.elements.namedItem("ship_cons_large").value = "32";
+      f.elements.namedItem("ship_cons_xl").value = "48";
+      f.elements.namedItem("customs_handling_ars").value = "4500";
+      setFormDirty("landed-settings-form", true);
+      toast("Preset Consolidado (2-3 cajas + MEP) cargado. Tocá 'Guardar parámetros' para recalcular el Radar.");
+    });
+  }
 
   document.getElementById("landed-settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();

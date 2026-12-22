@@ -528,15 +528,26 @@ class ScanService:
             sem = asyncio.Semaphore(4)
             english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify"}
 
-            async def _fetch_store(client: httpx.AsyncClient, store: dict[str, Any], query: str):
+            async def _fetch_store(client: httpx.AsyncClient, store: dict[str, Any], query: str, *, jan_code: str = ""):
                 connector = get_connector(store, proxy_name=proxy_name)
                 per_store_timeout = 55.0 if connector.config.get("apify_token") else 16.0
+                jan_clean = "".join(ch for ch in str(jan_code or "") if ch.isdigit())
+                use_jan_first = (
+                    len(jan_clean) == 13
+                    and store["adapter"] in ("surugaya_jp", "surugaya_en", "mandarake", "jdirect_shopping")
+                )
+                eff_query = jan_clean if use_jan_first else query
                 async with sem:
                     try:
                         raw_listings = await asyncio.wait_for(
-                            connector.search(client, query, max_results=10),
+                            connector.search(client, eff_query, max_results=10),
                             timeout=per_store_timeout,
                         )
+                        if not raw_listings and use_jan_first and query != eff_query:
+                            raw_listings = await asyncio.wait_for(
+                                connector.search(client, query, max_results=10),
+                                timeout=per_store_timeout,
+                            )
                         self._mark_store_status(store["id"], "ok", "")
                         if store["adapter"] == "mercadolibre_ar":
                             self._merge_punctual_into_ml_cache(store, query, raw_listings)
@@ -684,7 +695,7 @@ class ScanService:
                                     if force_refresh or not self._is_punctual_query_cached(
                                         cached_meta, query, conn_chk.get_cache_hours()
                                     ):
-                                        tasks.append(_fetch_store(client, store, query))
+                                        tasks.append(_fetch_store(client, store, query, jan_code=str(kit.get("jan_code") or "")))
                                         continue
 
                             swept_results.append((store, matched, None, s_id in complete_catalog_stores))
@@ -954,6 +965,7 @@ class ScanService:
         virtual = {
             "name": plan.official_name or q,
             "grade": plan.grade,
+            "jan_code": plan.jan_code,
             "required_keywords": plan.required_keywords,
             "queries_jp": [plan.query_jp],
             "queries_en": [plan.query_en],

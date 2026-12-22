@@ -170,7 +170,8 @@ def compute_identity_key(store_slug: str, listing: RawListing) -> str:
 
 
 def _normalize_tokens(text: str) -> str:
-    return re.sub(r"[\s\-_/・.:()（）\[\]【】]+", " ", (text or "").lower()).strip()
+    pre = str(text or "").replace("ν", " nu ").replace("Ν", " nu ")
+    return re.sub(r"[\s\-_/・.:()（）\[\]【】]+", " ", pre.lower()).strip()
 
 
 def _extract_kit_terms(kit: dict[str, Any]) -> list[tuple[str, ...]]:
@@ -514,8 +515,10 @@ class AIClassifier:
             "- query_jp: búsqueda corta en japonés real del kit para Suruga-ya/Mercari/JDirect.\n"
             "- query_en: búsqueda corta en inglés para HLJ/Amazon JP/Mandarake/Solaris.\n"
             "- query_ar: SOLO 2 o 3 palabras núcleo del nombre SIN escala ('1/144', '1/100') y SIN prefijos raros (ej: 'Gurren Lagann', 'RX-78-2', 'Gundam Epyon', 'Gundam Aerial'), porque Tiendanube/PrestaShop/WooCommerce fallan si una palabra sobra.\n"
-            "- grade (HG/RG/MG/PG/FM/SD/30MM o OTHER si no es Gunpla), scale ('1/144', '1/100', '1/60' o 'N/A'), box_tier (small/medium/large/xl), "
-            "required_keywords (2-3 palabras clave reales del modelo), excluded_keywords (otras escalas/grados, decals, metal parts, variantes especiales)."
+            "- grade (HG/RG/MG/PG/FM/SD/30MM o OTHER si no es Gunpla), scale ('1/144', '1/100', '1/60' o 'N/A'), "
+            "box_tier ('small' para HG 1/144 estándar como Aerial/Calibarn/Schwarzette/Immortal Justice, 'medium' para RG estándar o HG grandes, 'large' para MG estándar o RG grandes como Sazabi/Nu, 'xl' para PG/MG muy grandes), "
+            "jan_code (código de barras JAN de 13 dígitos Bandai SOLO si lo conocés con 100% certeza, si no dejalo vacío; NUNCA inventes dígitos), "
+            "required_keywords (2-3 palabras clave reales del modelo), excluded_keywords (otras escalas/grados, decals, metal parts, variantes distintas como 'hi-nu'/'hi-ν' cuando se busca 'nu gundam')."
         )
         text, model_used = self._invoke_with_fallback(prompt, QueryPlan.model_json_schema(), cfg)
         if text:

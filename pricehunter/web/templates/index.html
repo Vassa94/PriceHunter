@@ -16,10 +16,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-22" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-23" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-22" defer></script>
+  <script src="/static/app.js?v={{ version }}-23" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -345,7 +345,10 @@
         <div class="panel">
           <div class="panel-head">
             <h2>Parámetros de Importación y Cotización</h2>
-            <span id="dirty-landed" class="badge badge-warn hidden">Sin guardar</span>
+            <div class="row-actions">
+              <button type="button" id="btn-landed-preset-cons" class="btn btn-sm btn-ghost" title="Ajusta envío prorrateado por paquete consolidado de 2-3 cajas (JPFans + MEP)">✨ Preset Consolidado 2-3 cajas</button>
+              <span id="dirty-landed" class="badge badge-warn hidden">Sin guardar</span>
+            </div>
           </div>
           <form id="landed-settings-form" class="form-grid" data-dirty-badge="dirty-landed">
             <div class="settings-group">
@@ -634,9 +637,14 @@
           </div>
         </label>
       </div>
-      <label>URL ficha oficial bandai-hobby.net (opcional para traer MSRP exacto)
-        <input type="url" id="kit-bandai-url" placeholder="https://bandai-hobby.net/item/..." />
-      </label>
+      <div class="inline-pair">
+        <label>URL ficha oficial bandai-hobby.net (opcional)
+          <input type="url" id="kit-bandai-url" placeholder="https://bandai-hobby.net/item/..." />
+        </label>
+        <label>Código JAN-13 Bandai (opcional · evita errores de traducción JP)
+          <input type="text" name="jan_code" maxlength="13" placeholder="Ej: 4573102653222" />
+        </label>
+      </div>
       <div class="inline-pair">
         <label>Tamaño de caja
           <select name="box_tier">

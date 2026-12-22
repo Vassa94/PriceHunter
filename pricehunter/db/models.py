@@ -42,6 +42,7 @@ class KitIn(BaseModel):
     queries_ar: list[str] = Field(default_factory=list)
     required_keywords: list[str] = Field(default_factory=list)
     excluded_keywords: list[str] = Field(default_factory=list)
+    jan_code: str = Field(default="", max_length=20)
     target_ars_local: Optional[float] = None
     notes: str = ""
     enabled: bool = True
@@ -116,7 +117,8 @@ class QueryPlan(BaseModel):
     query_ar: str = Field(description="Mejor búsqueda corta para tiendas de Argentina y Mercado Libre (ej: 'RG Hi-Nu Gundam').")
     grade: GradeType = Field(default="RG", description="Grado Bandai: HG, RG, MG, PG, FM, SD, 30MM u OTHER.")
     scale: str = Field(default="1/144", description="Escala: 1/144, 1/100, 1/60 o N/A.")
-    box_tier: BoxTierType = Field(default="medium", description="Tamaño estimado de caja: small, medium, large o xl.")
+    box_tier: BoxTierType = Field(default="medium", description="Tamaño estimado de caja: small (HG 1/144 estándar, EG, SD), medium (RG estándar, HG grande), large (RG Sazabi/Nu/Hi-Nu, MG estándar) o xl (PG, MG Ver.Ka grande).")
+    jan_code: str = Field(default="", description="Código de barras JAN de 13 dígitos de Bandai SOLO si lo conocés con 100% de certeza (ej. '4573102653222'); si no estás seguro dejá vacío.")
     required_keywords: list[str] = Field(default_factory=list, description="2-3 términos clave obligatorios en minúscula.")
     excluded_keywords: list[str] = Field(default_factory=list, description="Términos a excluir: otras escalas/grados, decals, metal parts, variantes especiales.")
 

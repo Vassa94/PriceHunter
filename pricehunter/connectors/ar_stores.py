@@ -21,7 +21,9 @@ from pricehunter.db.models import RawListing
 
 
 def _norm_ml_text(text: str) -> str:
-    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+    # Normalizar letra griega ν/Ν (RG RX-93 ν Gundam) a "nu" antes de pasar a ASCII
+    pre = str(text or "").replace("ν", " nu ").replace("Ν", " nu ")
+    s = unicodedata.normalize("NFKD", pre).encode("ascii", "ignore").decode("ascii").lower()
     s = re.sub(r"[^a-z0-9.\-/]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -429,6 +431,8 @@ class MercadoLibreARConnector(BaseConnector):
         req_kw = _as_list(kit.get("required_keywords"))
         queries_jp = _as_list(kit.get("queries_jp"))
         queries_en = _as_list(kit.get("queries_en"))
+        jan_code = re.sub(r"[^0-9]", "", str(kit.get("jan_code") or ""))
+        bandai_short_sku = jan_code[-7:] if len(jan_code) == 13 else ""
 
         # Extraer tokens distintivos latinos (ej: "tallgeese", "immortal"+"justice", "sazabi", "rx-78-2")
         source_text = query_ar or (queries_en[0] if queries_en else kit_name)
@@ -439,6 +443,12 @@ class MercadoLibreARConnector(BaseConnector):
 
         # Tokens en japonés (katakana/kanji) para cruzar títulos de Mercari JP, Suruga-ya, Amazon JP, JDirect
         jp_tokens = _extract_jp_subject_tokens(queries_jp + req_kw)
+
+        # Protección explícita Nu Gundam vs Hi-Nu Gundam (evitar que Hi-Nu se mezcle cuando se busca Nu estándar)
+        kit_low_norm = _norm_ml_text(kit_name)
+        wants_nu_not_hinu = ("nu" in kit_low_norm.split() or "rx-93" in kit_low_norm) and (
+            "hi-nu" not in kit_low_norm and "hi nu" not in kit_low_norm and "ハイニュー" not in kit_name
+        )
 
         # Si el kit tiene un código modelo (ej. rx-78-2, ms-06s, msn-04ff), permitir match por código O nombre
         code_tokens = [t for t in _norm_ml_text(kit_name).split() if re.search(r"[a-z]+\-\d+", t)]
@@ -468,6 +478,17 @@ class MercadoLibreARConnector(BaseConnector):
                     )
             title_norm = _norm_ml_text(raw_title)
             title_words = set(title_norm.split())
+            title_compact = re.sub(r"[.\-/]", "", title_norm)
+
+            # Evitar contaminación Hi-Nu cuando se busca Nu Gundam estándar
+            if wants_nu_not_hinu and (
+                "hi-nu" in title_norm
+                or "hi nu" in title_norm
+                or "hinu" in title_compact
+                or "ハイニュー" in raw_title
+                or "hi-ν" in raw_title.lower()
+            ):
+                continue
 
             # Reconocer sub-grados de HG (HGUC, HGCE, HGAC, HGBF, HGIBO, HGTWFM) como HG
             has_grade = bool(
@@ -485,7 +506,14 @@ class MercadoLibreARConnector(BaseConnector):
 
             matched = False
             score = 0
-            if subject_tokens and all(tok in title_norm for tok in subject_tokens):
+            hay_jan = f"{raw_title} {item.url} {item.external_id}"
+            if jan_code and (jan_code in hay_jan or (bandai_short_sku and bandai_short_sku in hay_jan)):
+                matched = True
+                score += 15
+            elif subject_tokens and all(
+                (tok in title_norm) or (re.sub(r"[.\-/]", "", tok) in title_compact)
+                for tok in subject_tokens
+            ):
                 matched = True
                 score += 10
             elif jp_tokens and all(jt in raw_title for jt in jp_tokens):

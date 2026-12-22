@@ -668,3 +668,92 @@ def test_listing_identity_memory_reuses_disambiguated_other_kit_across_searches(
         assert "Tallgeese" in out_epyon[0][1].reason
         assert out_epyon[1][1].is_match is False
         assert fake_client.interactions.create.call_count == 1
+
+
+async def test_jan_code_greek_nu_hinu_guard_and_amazon_official_filter():
+    import httpx
+    import respx
+    from pricehunter.connectors.jp_stores import AmazonJPConnector
+
+    # 1. Griego ν -> nu + exclusión estricta de Hi-Nu / Hi-ν / ハイニュー
+    catalog = [
+        RawListing(
+            external_id="nu_greek",
+            title="RG 1/144 RX-93 ν Gundam Bandai",
+            url="https://suruga-ya.jp/item/1",
+            price_original=4620,
+            currency="JPY",
+        ),
+        RawListing(
+            external_id="hinu_trap",
+            title="RG 1/144 RX-93-v2 Hi-Nu Gundam Bandai",
+            url="https://ml/hinu",
+            price_original=180000,
+            currency="ARS",
+        ),
+        RawListing(
+            external_id="hinu_jp",
+            title="RG 1/144 Hi-νガンダム ハイニュー",
+            url="https://mercari/hinu",
+            price_original=5500,
+            currency="JPY",
+        ),
+        RawListing(
+            external_id="shiva_jan",
+            title="HG Black Nytos code Shiva (JAN 4573102662958)",
+            url="https://suruga-ya.com/en/product/5066295",
+            price_original=2970,
+            currency="JPY",
+        ),
+        RawListing(
+            external_id="rudro_ml",
+            title="Bandai Gundam 1/144 Hg Black Knight Squad Rud-ro.a (griffin)",
+            url="https://ml/rudro",
+            price_original=135000,
+            currency="ARS",
+        ),
+    ]
+
+    kit_nu = {"name": "RG 1/144 RX-93 Nu Gundam", "grade": "RG", "required_keywords": ["nu", "rg"]}
+    hits_nu = MercadoLibreARConnector.match_catalog_for_kit(catalog, kit_nu, query_ar="RG Nu Gundam")
+    assert [h.external_id for h in hits_nu] == ["nu_greek"]
+
+    kit_shiva = {
+        "name": "HG 1/144 Black Knight Squad Shi-ve.A",
+        "grade": "HG",
+        "jan_code": "4573102662958",
+        "required_keywords": ["shi-ve.a"],
+    }
+    hits_shiva = MercadoLibreARConnector.match_catalog_for_kit(catalog, kit_shiva, query_ar="Shi-ve.A")
+    assert [h.external_id for h in hits_shiva] == ["shiva_jan"]
+
+    kit_rudro = {
+        "name": "HG 1/144 Black Knight Squad Rud-ro.A",
+        "grade": "HG",
+        "required_keywords": ["rud-ro.a"],
+    }
+    hits_rudro = MercadoLibreARConnector.match_catalog_for_kit(catalog, kit_rudro, query_ar="Rud-ro.A")
+    assert [h.external_id for h in hits_rudro] == ["rudro_ml"]
+
+    # 2. Amazon JP con official_sellers_only=1 agrega filtro emi=AN1VRQENFRJN5 (vendido por Amazon.co.jp)
+    amz = AmazonJPConnector(
+        {
+            "slug": "amazon_jp",
+            "name": "Amazon Japan",
+            "region": "JP",
+            "currency": "JPY",
+            "base_url": "https://www.amazon.co.jp",
+            "search_url_template": "https://www.amazon.co.jp/-/en/s?k={query}",
+            "official_sellers_only": 1,
+            "config_json": "{}",
+        }
+    )
+    amz.rate_limit_delay = 0.0
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.get(url__regex=r"https://www\.amazon\.co\.jp/.*").mock(
+            return_value=httpx.Response(200, text="<html></html>")
+        )
+        async with httpx.AsyncClient() as client:
+            await amz.search(client, "RG Gundam Epyon")
+    assert route.call_count == 1
+    assert "emi=AN1VRQENFRJN5" in str(route.calls[0].request.url)
