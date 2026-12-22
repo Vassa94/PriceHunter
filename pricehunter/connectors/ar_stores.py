@@ -1,0 +1,945 @@
+"""Conectores para tiendas argentinas: Mercado Libre AR, Tiendanube, WooCommerce, Shopify y JSON-LD genérico."""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from urllib.parse import quote, quote_plus
+
+import httpx
+from bs4 import BeautifulSoup
+
+from pricehunter.connectors.base import (
+    BaseConnector,
+    ConnectorBlockedError,
+    detect_condition_hint,
+    make_external_id,
+    parse_ars_price,
+)
+from pricehunter.db.models import RawListing
+
+
+def _norm_ml_text(text: str) -> str:
+    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii").lower()
+    s = re.sub(r"[^a-z0-9.\-/]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_ML_GENERIC_TOKENS = {
+    "gundam", "gunpla", "bandai", "model", "kit", "spirits", "hobby", "plastic",
+    "1/144", "1/100", "1/60", "144", "100", "hg", "hguc", "hgce", "hgibo", "hgtwfm",
+    "rg", "mg", "pg", "sd", "eg", "fm", "ver", "ver.", "ew", "uc", "ce", "ibo",
+    "estandar", "standard", "revive", "edicion", "exclusiva", "mobile", "suit",
+    "maqueta", "figura", "para", "armar", "nuevo", "original", "japon", "de", "la", "el",
+}
+
+
+class MercadoLibreARConnector(BaseConnector):
+    """Busca en Mercado Libre Argentina vía SerpApi (engine=mercado_libre), Apify o API/HTML fallback.
+
+    Soporta Modo Barrido General (Catalog Sweep): 2-3 búsquedas amplias que traen ~120-180
+    publicaciones en total y luego se cruzan en local contra toda la Watchlist (0 llamadas extra).
+    """
+
+    DEFAULT_APIFY_ACTOR = "karamelo~mercadolibre-scraper-espanol-castellano"
+    DEFAULT_SWEEP_QUERIES = ["bandai gunpla", "gundam model kit", "bandai rg hg"]
+
+    def get_provider(self) -> str:
+        explicit = str(self.config.get("provider") or "").strip().lower()
+        if explicit in ("serpapi", "apify", "none"):
+            return explicit
+        if str(self.config.get("serpapi_key") or "").strip():
+            return "serpapi"
+        if str(self.config.get("apify_token") or "").strip():
+            return "apify"
+        return "none"
+
+    def is_sweep_enabled(self) -> bool:
+        provider = self.get_provider()
+        if provider not in ("serpapi", "apify"):
+            return False
+        return bool(self.config.get("sweep_mode", True))
+
+    def get_sweep_queries(self) -> list[str]:
+        raw = self.config.get("sweep_queries")
+        if isinstance(raw, list):
+            cleaned = [str(x).strip() for x in raw if str(x).strip()]
+            if cleaned:
+                return cleaned[:6]
+        elif isinstance(raw, str) and raw.strip():
+            cleaned = [x.strip() for x in raw.split(",") if x.strip()]
+            if cleaned:
+                return cleaned[:6]
+        return list(self.DEFAULT_SWEEP_QUERIES)
+
+    async def _search_serpapi(self, client: httpx.AsyncClient, query: str, max_results: int = 48) -> list[RawListing]:
+        api_key = str(self.config.get("serpapi_key") or "").strip()
+        if not api_key:
+            return []
+        params: dict[str, str] = {
+            "engine": "mercado_libre",
+            "mercado_libre_domain": "mercadolibre.com.ar",
+            "q": query,
+            "api_key": api_key,
+        }
+        sort_val = str(self.config.get("serpapi_sort") or "").strip()
+        if sort_val:
+            params["sort"] = sort_val
+        resp = await client.get(
+            "https://serpapi.com/search.json",
+            params=params,
+            timeout=25.0,
+        )
+        if resp.status_code in (401, 403):
+            raise ConnectorBlockedError("API Key de SerpApi inválida o sin permisos.")
+        if resp.status_code == 429:
+            raise ConnectorBlockedError("Cuota mensual de SerpApi agotada (HTTP 429).")
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            err_txt = str(data.get("error"))
+            if "run out of searches" in err_txt.lower() or "invalid api key" in err_txt.lower():
+                raise ConnectorBlockedError(f"SerpApi: {err_txt}")
+            raise RuntimeError(f"SerpApi error: {err_txt}")
+        return self.parse_serpapi_items(data, max_results=max_results)
+
+    def parse_serpapi_items(self, data: dict, max_results: int = 48) -> list[RawListing]:
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        raw_items = data.get("organic_results") or data.get("results") or []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            href = str(item.get("link") or item.get("url") or "").split("#")[0].strip()
+
+            shipping_obj = item.get("shipping")
+            shipping_txt = ""
+            if isinstance(shipping_obj, dict):
+                shipping_txt = str(shipping_obj.get("text") or "").lower()
+            elif isinstance(shipping_obj, str):
+                shipping_txt = shipping_obj.lower()
+            seller_obj = item.get("seller")
+            if isinstance(seller_obj, dict):
+                seller_name = str(seller_obj.get("name") or seller_obj.get("nickname") or "Mercado Libre AR").strip()
+                seller_is_official = bool(seller_obj.get("official") or seller_obj.get("is_official"))
+            else:
+                seller_name = str(seller_obj or "Mercado Libre AR").strip()
+                seller_is_official = False
+
+            # Excluir "Compra Internacional" para reflejar solo stock real en Argentina
+            joined_flags = f"{title} {shipping_txt} {seller_name}".lower()
+            if "compra internacional" in joined_flags or "envio internacional" in joined_flags or "envío internacional" in joined_flags:
+                continue
+            if item.get("international_shipping") is True or item.get("is_international") is True:
+                continue
+
+            price_obj = item.get("price")
+            currency = "ARS"
+            price: float | None = None
+            if isinstance(price_obj, dict):
+                cur_raw = str(price_obj.get("currency") or price_obj.get("raw") or "$").upper()
+                if "US" in cur_raw or "USD" in cur_raw:
+                    currency = "USD"
+                val = None
+                for k_val in ("extracted", "current", "value", "raw"):
+                    if price_obj.get(k_val) is not None:
+                        val = price_obj.get(k_val)
+                        break
+                if isinstance(val, (int, float)):
+                    price = float(val) if float(val) > 0 else None
+                elif val is not None:
+                    price = (
+                        float(str(val).replace(",", "").replace("$", "").replace("US", "").strip())
+                        if currency == "USD" and re.search(r"\d", str(val))
+                        else parse_ars_price(str(val))
+                    )
+            elif isinstance(price_obj, (int, float)):
+                price = float(price_obj) if float(price_obj) > 0 else None
+            elif isinstance(price_obj, str):
+                if "US" in price_obj.upper() or "USD" in price_obj.upper():
+                    currency = "USD"
+                    m_usd = re.search(r"(\d+(?:[.,]\d+)?)", price_obj)
+                    price = float(m_usd.group(1).replace(",", ".")) if m_usd else None
+                else:
+                    price = parse_ars_price(price_obj)
+
+            if not title or not price or price <= 0:
+                continue
+
+            mla_match = re.search(r"(MLA[-]?\d+)", href, re.I)
+            ext_id = str(
+                item.get("product_id")
+                or item.get("id")
+                or (mla_match.group(1).replace("-", "").upper() if mla_match else "")
+                or make_external_id(self.slug, href, title)
+            )
+            if ext_id in seen:
+                continue
+            seen.add(ext_id)
+
+            is_official = bool(
+                seller_is_official
+                or item.get("official_store")
+                or "tienda oficial" in seller_name.lower()
+                or "oficial" in seller_name.lower()
+            )
+            img = str(item.get("thumbnail") or item.get("image") or "").strip()
+            cond = detect_condition_hint(title)
+            if cond == "unknown":
+                raw_cond = str(item.get("condition") or "").lower()
+                cond = "opened_unbuilt" if ("usado" in raw_cond or "used" in raw_cond) else "new_unbuilt"
+
+            results.append(
+                RawListing(
+                    external_id=ext_id,
+                    title=title,
+                    url=href or self.base_url,
+                    price_original=price,
+                    currency=currency,  # type: ignore[arg-type]
+                    seller_name=seller_name,
+                    seller_type="official_shop" if is_official else "private_reseller",
+                    condition_hint=cond,
+                    in_stock=True,
+                    image_url=img,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    async def sweep_catalog(
+        self,
+        client: httpx.AsyncClient,
+        sweep_queries: list[str] | None = None,
+        max_per_query: int = 48,
+    ) -> list[RawListing]:
+        """Ejecuta el Modo Barrido General (2-3 búsquedas amplias) y deduplica resultados."""
+        queries = sweep_queries or self.get_sweep_queries()
+        provider = self.get_provider()
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        last_exc: Exception | None = None
+
+        for sq in queries:
+            try:
+                if provider == "serpapi":
+                    batch = await self._search_serpapi(client, sq, max_results=max_per_query)
+                elif provider == "apify":
+                    batch = await self._search_apify(client, sq, max_results=max_per_query)
+                else:
+                    batch = []
+            except ConnectorBlockedError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+            for item in batch:
+                if item.external_id in seen:
+                    continue
+                seen.add(item.external_id)
+                combined.append(item)
+
+        if not combined and last_exc is not None:
+            raise last_exc
+        return combined
+
+    @staticmethod
+    def match_catalog_for_kit(
+        catalog: list[RawListing],
+        kit: dict,
+        query_ar: str = "",
+        max_results: int = 12,
+    ) -> list[RawListing]:
+        """Cruza en local el catálogo barrido de ML contra un kit específico (0 llamadas API)."""
+        if not catalog:
+            return []
+
+        kit_name = str(kit.get("name") or "")
+        grade = str(kit.get("grade") or "").strip().lower()
+        req_kw = kit.get("required_keywords") or []
+        if isinstance(req_kw, str):
+            try:
+                req_kw = json.loads(req_kw)
+            except Exception:
+                req_kw = []
+
+        # Extraer tokens distintivos del sujeto del kit (ej: "tallgeese", "immortal"+"justice", "sazabi", "rx-78-2")
+        source_text = query_ar or kit_name
+        raw_tokens = [t for t in _norm_ml_text(source_text).split() if len(t) >= 2]
+        subject_tokens = [t for t in raw_tokens if t not in _ML_GENERIC_TOKENS]
+        if not subject_tokens:
+            subject_tokens = [t for t in _norm_ml_text(kit_name).split() if len(t) >= 2 and t not in _ML_GENERIC_TOKENS]
+
+        # Si el kit tiene un código modelo (ej. rx-78-2, ms-06s, msn-04ff), permitir match por código O nombre
+        code_tokens = [t for t in _norm_ml_text(kit_name).split() if re.search(r"[a-z]+\-\d+", t)]
+        distinctive_req = [
+            _norm_ml_text(k) for k in req_kw
+            if _norm_ml_text(k) and _norm_ml_text(k) not in _ML_GENERIC_TOKENS and len(_norm_ml_text(k)) >= 3
+        ]
+
+        other_grades = {"hg", "rg", "mg", "pg", "sd"} - ({grade} if grade in {"hg", "rg", "mg", "pg", "sd"} else set())
+
+        scored: list[tuple[int, float, RawListing]] = []
+        for item in catalog:
+            title_norm = _norm_ml_text(item.title)
+            title_words = set(title_norm.split())
+
+            # Excluir si el título pertenece explícitamente a otro grado distinto
+            if grade in {"hg", "rg", "mg", "pg", "sd"}:
+                if any(og in title_words for og in other_grades) and grade not in title_words:
+                    continue
+
+            matched = False
+            score = 0
+            if subject_tokens and all(tok in title_norm for tok in subject_tokens):
+                matched = True
+                score += 10
+            elif code_tokens and any(ct in title_norm for ct in code_tokens):
+                matched = True
+                score += 8
+            elif distinctive_req and all(rk in title_norm for rk in distinctive_req):
+                matched = True
+                score += 7
+
+            if not matched:
+                continue
+
+            if grade and grade in title_words:
+                score += 4
+            if "1/144" in kit_name and ("1/144" in title_norm or "1:144" in title_norm or "144" in title_words):
+                score += 2
+            scored.append((-score, item.price_original, item))
+
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in scored[:max_results]]
+
+    async def _search_apify(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        token = str(self.config.get("apify_token") or "").strip()
+        if not token:
+            return []
+        actor = str(self.config.get("apify_actor") or self.DEFAULT_APIFY_ACTOR).strip().replace("/", "~")
+        url = f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items"
+        payload = {
+            "keyword": query,
+            "country": "https://listado.mercadolibre.com.ar/",
+            "sort": "relevance",
+            "maxPages": 1,
+            "promoted": False,
+            "extractProductDetails": False,
+            "includeReviews": False,
+        }
+        resp = await client.post(
+            url,
+            params={"token": token, "limit": max_results},
+            json=payload,
+            timeout=50.0,
+        )
+        if resp.status_code in (401, 403):
+            raise ConnectorBlockedError("Token de Apify inválido o sin permisos.")
+        if resp.status_code == 402:
+            raise ConnectorBlockedError("Crédito mensual gratuito de Apify agotado (HTTP 402).")
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, list):
+            return []
+        return self.parse_apify_items(data, max_results=max_results)
+
+    def parse_apify_items(self, items: list[dict], max_results: int = 12) -> list[RawListing]:
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            # Excluir "Compra Internacional" dentro de Mercado Libre AR para que represente stock real en Argentina
+            if item.get("esCompraInternacional") is True:
+                continue
+
+            title = str(
+                item.get("articuloTitulo")
+                or item.get("title")
+                or item.get("titulo")
+                or item.get("name")
+                or item.get("nombre")
+                or ""
+            ).strip()
+            href = str(
+                item.get("zProductoLink")
+                or item.get("url")
+                or item.get("link")
+                or item.get("permalink")
+                or item.get("enlace")
+                or ""
+            ).split("#")[0].strip()
+
+            raw_price = (
+                item.get("nuevoPrecio")
+                or item.get("price")
+                or item.get("precio")
+                or item.get("currentPrice")
+                or item.get("precioActual")
+                or item.get("salePrice")
+            )
+            currency = str(item.get("Moneda") or item.get("currency") or "ARS").upper()
+            if currency not in ("ARS", "USD"):
+                currency = "ARS"
+
+            if isinstance(raw_price, (int, float)):
+                price = float(raw_price) if float(raw_price) > 0 else None
+            elif currency == "USD":
+                try:
+                    price = float(str(raw_price or "").replace(",", "").replace("$", "").strip())
+                except ValueError:
+                    price = None
+            else:
+                price = parse_ars_price(str(raw_price or ""))
+
+            if not title or not price:
+                continue
+
+            ext_id = str(
+                item.get("idPublicacion")
+                or item.get("id")
+                or item.get("itemId")
+                or make_external_id(self.slug, href, title)
+            )
+            if ext_id in seen:
+                continue
+            seen.add(ext_id)
+
+            seller_raw = (
+                item.get("Vendedor")
+                or item.get("seller")
+                or item.get("vendedor")
+                or item.get("store")
+                or item.get("tienda")
+                or ""
+            )
+            if isinstance(seller_raw, dict):
+                seller_name = str(seller_raw.get("name") or seller_raw.get("nickname") or "Mercado Libre AR")
+            else:
+                seller_name = str(seller_raw or "Mercado Libre AR").strip()
+
+            is_official = bool(
+                item.get("esTiendaOficial")
+                or item.get("officialStore")
+                or item.get("tiendaOficial")
+                or item.get("isOfficialStore")
+                or "tienda oficial" in seller_name.lower()
+            )
+            img = (
+                item.get("imgDireccion")
+                or item.get("image")
+                or item.get("imagen")
+                or item.get("thumbnail")
+                or item.get("img")
+                or item.get("imageUrl")
+                or ""
+            )
+            if isinstance(img, list):
+                img = img[0] if img else ""
+
+            cond = detect_condition_hint(title)
+            if cond == "unknown":
+                raw_cond = str(item.get("condition") or item.get("condicion") or "").lower()
+                cond = "opened_unbuilt" if ("usado" in raw_cond or "used" in raw_cond) else "new_unbuilt"
+
+            # En los listados de búsqueda de ML (con extractProductDetails=False), el actor suele marcar enStock=False
+            # cuando la tarjeta no trae texto explícito de stock, pero ML solo lista publicaciones activas con stock.
+            in_stock = True
+
+            results.append(
+                RawListing(
+                    external_id=ext_id,
+                    title=title,
+                    url=href or self.base_url,
+                    price_original=price,
+                    currency=currency,  # type: ignore[arg-type]
+                    seller_name=seller_name,
+                    seller_type="official_shop" if is_official else "private_reseller",
+                    condition_hint=cond,
+                    in_stock=in_stock,
+                    image_url=str(img),
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    async def _resolve_oauth_token(self, client: httpx.AsyncClient) -> str:
+        token = str(self.config.get("access_token") or "").strip()
+        if token:
+            return token
+        cid = str(self.config.get("client_id") or "").strip()
+        csec = str(self.config.get("client_secret") or "").strip()
+        if not cid or not csec:
+            return ""
+        try:
+            resp = await client.post(
+                "https://api.mercadolibre.com/oauth/token",
+                data={"grant_type": "client_credentials", "client_id": cid, "client_secret": csec},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                return str(resp.json().get("access_token") or "")
+        except Exception:
+            pass
+        return ""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        provider = self.get_provider()
+        # 0. Si hay SerpApi configurado (recomendado), usar motor nativo mercado_libre
+        if provider == "serpapi" and str(self.config.get("serpapi_key") or "").strip():
+            return await self._search_serpapi(client, query, max_results=max_results)
+
+        # 0b. Si hay token de Apify configurado, usar karamelo/mercadolibre-scraper-espanol-castellano
+        if provider == "apify" and str(self.config.get("apify_token") or "").strip():
+            return await self._search_apify(client, query, max_results=max_results)
+
+        # 1. API oficial de Mercado Libre AR (MLA)
+        api_url = f"https://api.mercadolibre.com/sites/MLA/search?q={quote_plus(query)}&limit={max_results}"
+        headers = {"User-Agent": "PriceHunter/0.1", "Accept": "application/json"}
+        token = await self._resolve_oauth_token(client)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        try:
+            resp = await client.get(api_url, headers=headers, timeout=self.timeout_seconds)
+            if resp.status_code == 200:
+                data = resp.json()
+                parsed = self.parse_api_json(data, max_results=max_results)
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+        # 2. Fallback HTML listado.mercadolibre.com.ar (detectando verificación de cuenta ML)
+        slug_q = quote(query.strip().replace(" ", "-"))
+        html_url = f"https://listado.mercadolibre.com.ar/{slug_q}_ITEM*CONDITION_2230284"
+        resp_html = await client.get(
+            html_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                "Accept-Language": "es-AR,es;q=0.9",
+            },
+            timeout=self.timeout_seconds,
+            follow_redirects=True,
+        )
+        final_url = str(resp_html.url).lower()
+        if "account-verification" in final_url or "suspicious-traffic" in resp_html.text[:3000].lower():
+            raise ConnectorBlockedError(
+                "Mercado Libre bloqueó tráfico sin autenticar. "
+                "Cargá tu API Key de SerpApi (250/mes gratis) en Tiendas -> Mercado Libre AR -> API ML."
+            )
+        resp_html.raise_for_status()
+        return self.parse_html(resp_html.text, max_results=max_results)
+
+    def parse_api_json(self, data: dict, max_results: int = 12) -> list[RawListing]:
+        results: list[RawListing] = []
+        for item in data.get("results", [])[:max_results]:
+            title = str(item.get("title") or "").strip()
+            price = float(item.get("price") or 0)
+            currency = str(item.get("currency_id") or "ARS").upper()
+            if not title or price <= 0 or currency not in ("ARS", "USD"):
+                continue
+            seller_obj = item.get("seller") or {}
+            seller_name = str(seller_obj.get("nickname") or "Vendedor ML")
+            is_official = bool(item.get("official_store_id"))
+            cond_raw = str(item.get("condition") or "new").lower()
+            cond = detect_condition_hint(title)
+            if cond == "unknown":
+                cond = "new_unbuilt" if cond_raw == "new" else "opened_unbuilt"
+            results.append(
+                RawListing(
+                    external_id=str(item.get("id") or make_external_id(self.slug, item.get("permalink", ""), title)),
+                    title=title,
+                    url=str(item.get("permalink") or ""),
+                    price_original=price,
+                    currency=currency,  # type: ignore[arg-type]
+                    seller_name=seller_name,
+                    seller_type="official_shop" if is_official else "private_reseller",
+                    condition_hint=cond,
+                    in_stock=int(item.get("available_quantity") or 1) > 0,
+                    image_url=str(item.get("thumbnail") or ""),
+                )
+            )
+        return results
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        for card in soup.select("li.ui-search-layout__item, div.poly-card"):
+            link_el = card.select_one("a.poly-component__title, a.ui-search-link, h2 a, h3 a")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = link_el.get("href", "").split("#")[0]
+            price_el = card.select_one(".andes-money-amount__fraction, .price-tag-fraction")
+            price = parse_ars_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            img_el = card.select_one("img")
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency="ARS",
+                    seller_name="Mercado Libre AR",
+                    seller_type="private_reseller",
+                    condition_hint=detect_condition_hint(title),
+                    in_stock=True,
+                    image_url=(img_el.get("data-src") or img_el.get("src") or "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class TiendanubeConnector(BaseConnector):
+    """Adaptador genérico para cualquier tienda argentina en Tiendanube (Toyz, Gemu, Blinktrashh, Yokai, etc.)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search/?q={quote_plus(query)}"
+        )
+        html = await self.fetch_text(client, url)
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        seen_urls: set[str] = set()
+        selectors = (
+            ".js-item-product, .item-product, div[data-product-id], "
+            ".product-item, article.product"
+        )
+        for card in soup.select(selectors):
+            link_el = card.select_one("a.item-link, a.js-item-name, .item-name a, h2 a, h3 a, a[href*='/productos/']")
+            if not link_el:
+                continue
+            title_el = card.select_one(".js-item-name, .item-name, .product-name")
+            title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one(
+                ".js-price-display, .item-price, span[data-product-price], .price-display, .price"
+            )
+            price = parse_ars_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price or href in seen_urls:
+                continue
+            seen_urls.add(href)
+            card_low = card.get_text(" ", strip=True).lower()
+            sold_out = any(w in card_low for w in ("sin stock", "agotado", "out of stock"))
+            prod_id = card.get("data-product-id") or make_external_id(self.slug, href, title)
+            img_el = card.select_one("img")
+            img_url = ""
+            if img_el:
+                raw_src = img_el.get("data-src") or img_el.get("src") or ""
+                if raw_src.startswith("//"):
+                    img_url = "https:" + raw_src
+                elif raw_src:
+                    img_url = self.resolve_url(raw_src)
+            results.append(
+                RawListing(
+                    external_id=str(prod_id),
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency="ARS",
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=not sold_out,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class WooCommerceConnector(BaseConnector):
+    """Adaptador genérico para tiendas WooCommerce argentinas (ej. gunpla.com.ar)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        # 1. Intentar WooCommerce Store API pública (/wp-json/wc/store/v1/products)
+        api_url = f"{self.base_url}/wp-json/wc/store/v1/products?search={quote_plus(query)}&per_page={max_results}"
+        try:
+            resp = await client.get(
+                api_url,
+                headers={"User-Agent": "PriceHunter/0.1", "Accept": "application/json"},
+                timeout=self.timeout_seconds,
+            )
+            if resp.status_code == 200 and isinstance(resp.json(), list):
+                parsed = self.parse_store_api(resp.json(), max_results=max_results)
+                if parsed:
+                    return parsed
+        except Exception:
+            pass
+
+        # 2. Fallback HTML WooCommerce clásico
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/?s={quote_plus(query)}&post_type=product"
+        )
+        html = await self.fetch_text(client, url)
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_store_api(self, items: list[dict], max_results: int = 12) -> list[RawListing]:
+        results: list[RawListing] = []
+        for item in items[:max_results]:
+            title = BeautifulSoup(str(item.get("name") or ""), "lxml").get_text(" ", strip=True)
+            href = str(item.get("permalink") or "")
+            prices = item.get("prices") or {}
+            minor = int(prices.get("currency_minor_unit") or 2)
+            raw_price = prices.get("price") or prices.get("sale_price") or prices.get("regular_price")
+            if not title or not raw_price:
+                continue
+            try:
+                price = float(raw_price) / (10 ** minor)
+            except (ValueError, TypeError):
+                continue
+            if price < 1000:
+                continue
+            images = item.get("images") or []
+            results.append(
+                RawListing(
+                    external_id=str(item.get("id") or make_external_id(self.slug, href, title)),
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency="ARS",
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=bool(item.get("is_in_stock", True)),
+                    image_url=str(images[0].get("src", "")) if images else "",
+                )
+            )
+        return results
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        for card in soup.select("li.product, div.product-small, article.product"):
+            link_el = card.select_one("a.woocommerce-LoopProduct-link, .woocommerce-loop-product__title a, h2 a, a[href*='/producto/'], a[href*='/product/']")
+            if not link_el:
+                continue
+            title_el = card.select_one(".woocommerce-loop-product__title, .product-title, h2")
+            title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
+            href = self.resolve_url(link_el.get("href", ""))
+            # Si hay oferta (<ins>), priorizar el precio rebajado
+            price_el = card.select_one(".price ins .amount, .price .amount, .price")
+            price = parse_ars_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            sold_out = "outofstock" in " ".join(card.get("class", [])).lower() or "agotado" in card.get_text(" ", strip=True).lower()
+            img_el = card.select_one("img")
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency="ARS",
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=not sold_out,
+                    image_url=(img_el.get("data-src") or img_el.get("src") or "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class ShopifyConnector(BaseConnector):
+    """Adaptador genérico para cualquier tienda Shopify en ARS, USD o JPY (AR o JP, ej. Solaris Japan)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        api_url = (
+            f"{self.base_url}/search/suggest.json?q={quote_plus(query)}"
+            f"&resources[type]=product&resources[limit]={max_results}"
+        )
+        resp = await client.get(api_url, headers={"User-Agent": "PriceHunter/0.1"}, timeout=self.timeout_seconds)
+        resp.raise_for_status()
+        return self.parse_suggest_json(resp.json(), max_results=max_results)
+
+    def parse_suggest_json(self, data: dict, max_results: int = 12) -> list[RawListing]:
+        products = data.get("resources", {}).get("results", {}).get("products", [])
+        results: list[RawListing] = []
+        for p in products[:max_results]:
+            title = str(p.get("title") or "").strip()
+            raw_p = str(p.get("price") or "").strip()
+            if self.currency == "ARS":
+                price = parse_ars_price(raw_p)
+            else:
+                try:
+                    val = float(raw_p.replace(",", ""))
+                    price = val if val > 1.0 else None
+                except ValueError:
+                    price = None
+            href = self.resolve_url(str(p.get("url") or ""))
+            if not title or not price:
+                continue
+            results.append(
+                RawListing(
+                    external_id=str(p.get("id") or make_external_id(self.slug, href, title)),
+                    title=title,
+                    url=href,
+                    proxy_url=href,
+                    price_original=price,
+                    currency=self.currency,  # type: ignore[arg-type]
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=bool(p.get("available", True)),
+                    image_url=str(p.get("image") or ""),
+                )
+            )
+        return results
+
+
+class GenericJsonLdConnector(BaseConnector):
+    """Adaptador universal basado en Schema.org JSON-LD + heurística HTML (útil para Wix / sitios a medida)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search?q={quote_plus(query)}"
+        )
+        html = await self.fetch_text(client, url)
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+
+        # 1. Extraer productos desde JSON-LD (Schema.org Product / ItemList)
+        for script in soup.select("script[type='application/ld+json']"):
+            if not script.string:
+                continue
+            try:
+                data = json.loads(script.string)
+            except json.JSONDecodeError:
+                continue
+            for prod in self._find_products(data):
+                title = str(prod.get("name") or "").strip()
+                offers = prod.get("offers") or {}
+                if isinstance(offers, list):
+                    offers = offers[0] if offers else {}
+                raw_price = offers.get("price") or offers.get("lowPrice")
+                price = parse_ars_price(str(raw_price or ""))
+                href = self.resolve_url(str(prod.get("url") or offers.get("url") or ""))
+                if not title or not price:
+                    continue
+                avail = str(offers.get("availability") or "").lower()
+                in_stock = "outofstock" not in avail
+                img = prod.get("image") or ""
+                if isinstance(img, list):
+                    img = img[0] if img else ""
+                results.append(
+                    RawListing(
+                        external_id=str(prod.get("sku") or make_external_id(self.slug, href, title)),
+                        title=title,
+                        url=href or self.base_url,
+                        price_original=price,
+                        currency=self.currency,  # type: ignore[arg-type]
+                        seller_name=self.name,
+                        seller_type="official_shop",
+                        condition_hint="new_unbuilt",
+                        in_stock=in_stock,
+                        image_url=str(img),
+                    )
+                )
+                if len(results) >= max_results:
+                    return results
+
+        # 1b. Extraer productos de Wix Stores (documentType: public/stores/products, ej. GundamStoreArgentina)
+        seen_wix: set[str] = set()
+        for m in re.finditer(
+            r'"title":"([^"]{3,180})","url":"([^"]+)","id":"([^"]+)","documentType":"public\\/stores\\/products","price":"([^"]+)"(?:,"inStock":(true|false))?',
+            html,
+        ):
+            title = m.group(1).replace("\\/", "/")
+            href = m.group(2).replace("\\/", "/")
+            prod_id = m.group(3)
+            price = parse_ars_price(m.group(4))
+            in_stock = (m.group(5) or "true") == "true"
+            if not title or not price or prod_id in seen_wix:
+                continue
+            seen_wix.add(prod_id)
+            # Buscar media ID cercano justo antes de "title" para armar la URL de imagen estática de Wix
+            pre_chunk = html[max(0, m.start() - 260) : m.start()]
+            img_m = re.search(r'"([a-f0-9]+_[a-f0-9]+~mv2\.(?:png|jpe?g|webp))"', pre_chunk, re.I)
+            img_url = f"https://static.wixstatic.com/media/{img_m.group(1)}" if img_m else ""
+            results.append(
+                RawListing(
+                    external_id=prod_id,
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency=self.currency,  # type: ignore[arg-type]
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=in_stock,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                return results
+
+        # 2. Fallback HTML genérico para tarjetas de producto (Wix Stores, Empretienda, etc.)
+        for card in soup.select("[data-hook='product-list-grid-item'], .product-card, article"):
+            link_el = card.select_one("a[href]")
+            if not link_el:
+                continue
+            title_el = card.select_one("[data-hook='product-item-name'], h2, h3, .title")
+            title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
+            price_el = card.select_one("[data-hook='product-item-price-to-pay'], [class*='price']")
+            price = parse_ars_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            href = self.resolve_url(link_el.get("href", ""))
+            img_el = card.select_one("img")
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    price_original=price,
+                    currency=self.currency,  # type: ignore[arg-type]
+                    seller_name=self.name,
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock="agotado" not in card.get_text(" ", strip=True).lower(),
+                    image_url=(img_el.get("src") or "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    @staticmethod
+    def _find_products(node: object) -> list[dict]:
+        found: list[dict] = []
+        if isinstance(node, dict):
+            node_type = node.get("@type")
+            if node_type == "Product" or (isinstance(node_type, list) and "Product" in node_type):
+                found.append(node)
+            for val in node.values():
+                found.extend(GenericJsonLdConnector._find_products(val))
+        elif isinstance(node, list):
+            for el in node:
+                found.extend(GenericJsonLdConnector._find_products(el))
+        return found

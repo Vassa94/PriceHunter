@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PriceHunter · Radar Gunpla JP ↔ AR</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-13" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-13" />
+  <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="/static/app.js?v={{ version }}-13" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="brand">
+        <div class="logo-badge" title="PriceHunter Gunpla">
+          <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+            <path d="M16 15L4 7L6.5 11.5L16 17.5L25.5 11.5L28 7L16 15Z" fill="#38bdf8"/>
+            <polygon points="16,5 18.2,12 16,14.5 13.8,12" fill="#ef4444"/>
+            <path d="M9 14L10.2 23.5L16 27L21.8 23.5L23 14" stroke="#e6edf7" stroke-width="1.6" stroke-linejoin="round"/>
+            <path d="M11.2 18L14.8 19L13.8 20.6L10.8 19.6Z" fill="#facc15"/>
+            <path d="M20.8 18L17.2 19L18.2 20.6L21.2 19.6Z" fill="#facc15"/>
+            <polygon points="14.5,24 17.5,24 16.6,26.6 15.4,26.6" fill="#ef4444"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>PriceHunter <span class="ver">v{{ version }}</span></h1>
+          <p class="subtitle">Radar y Arbitraje de Model Kits · Japón ↔ Argentina</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="fx-ticker" class="fx-pill desktop-only-pill">Cargando cotizaciones...</div>
+        <div id="sched-pill" class="status-pill desktop-only-pill"><i data-lucide="clock" class="ic" aria-hidden="true"></i><span>Scheduler</span></div>
+        <button type="button" id="btn-refresh-fx" class="btn btn-ghost" title="Actualizar cotizaciones JPY/USD y Dólar MEP" aria-label="Actualizar cotizaciones FX"><i data-lucide="refresh-cw" class="ic" aria-hidden="true"></i><span>FX</span></button>
+        <button type="button" id="btn-scan-now" class="btn btn-primary"><i data-lucide="zap" class="ic" aria-hidden="true"></i><span class="scan-label-full">Escanear ahora</span><span class="scan-label-short">Escanear</span></button>
+      </div>
+    </div>
+
+    <!-- Mobile slim 1-line FX + schedule strip -->
+    <div class="fx-strip-mobile">
+      <span id="fx-ticker-mobile" class="fx-strip-main">Cargando cotizaciones...</span>
+      <span id="sched-pill-mobile" class="fx-strip-sched"><i data-lucide="clock" class="ic" aria-hidden="true"></i><span>—</span></span>
+    </div>
+  </header>
+
+  <div class="tabs-wrap">
+    <nav class="tabs" role="tablist" aria-label="Secciones principales">
+      <button type="button" class="tab active" data-tab="radar" role="tab" aria-selected="true" aria-controls="tab-radar"><i data-lucide="radar" class="ic" aria-hidden="true"></i><span>Radar de Ofertas</span></button>
+      <button type="button" class="tab" data-tab="watchlist" role="tab" aria-selected="false" aria-controls="tab-watchlist">
+        <svg class="ic ic-gundam" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 10L3 4.5L5.2 8.2L12 12L18.8 8.2L21 4.5L12 10Z"/>
+          <path d="M12 4V10"/>
+          <path d="M6.5 10.5L7.5 18L12 20.5L16.5 18L17.5 10.5"/>
+          <path d="M9 14.5H10.5M13.5 14.5H15"/>
+        </svg>
+        <span>Watchlist</span>
+      </button>
+      <button type="button" class="tab" data-tab="stores" role="tab" aria-selected="false" aria-controls="tab-stores"><i data-lucide="store" class="ic" aria-hidden="true"></i><span>Tiendas (JP / AR)</span></button>
+      <button type="button" class="tab" data-tab="calculator" role="tab" aria-selected="false" aria-controls="tab-calculator"><i data-lucide="calculator" class="ic" aria-hidden="true"></i><span>Calculadora Landed</span></button>
+      <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings"><i data-lucide="settings" class="ic" aria-hidden="true"></i><span>Configuración e IA</span></button>
+    </nav>
+  </div>
+
+  <main class="container">
+    <!-- TAB 1: RADAR -->
+    <section id="tab-radar" class="tab-panel active" role="tabpanel">
+      <div class="kpi-strip" id="kpi-grid"></div>
+
+      <form id="discover-form" class="live-search-bar">
+        <label class="live-search-label" for="discover-query">
+          <i data-lucide="search" class="ic" aria-hidden="true"></i>
+          <span>Buscar en vivo vs. MSRP</span>
+        </label>
+        <input type="search" id="discover-query" class="live-search-input" placeholder="Ej: HG Barbatos, RG Hi-Nu Gundam, MG Wing Zero..." required />
+        <button type="submit" class="btn btn-primary btn-sm" id="btn-discover">Buscar precios</button>
+      </form>
+      <div id="discover-results" class="panel hidden"></div>
+
+      <div class="panel panel-radar-list">
+        <div class="panel-head">
+          <div class="head-with-count">
+            <h2>Comparativa Japón vs. Argentina</h2>
+            <span id="radar-visible-count" class="kit-meta"></span>
+          </div>
+          <div class="toolbar">
+            <div class="chips-scroll">
+              <div id="radar-chips" class="chip-group" role="group" aria-label="Filtrar por veredicto y grado"></div>
+            </div>
+            <div class="sub-filter-row">
+              <input type="search" id="table-search" class="table-filter-input" placeholder="Filtrar watchlist..." aria-label="Filtrar watchlist" />
+              <label class="toggle-inline toggle-pill-mobile">
+                <input type="checkbox" id="filter-official-only" />
+                <span>Solo oficiales</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap desktop-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Kit</th>
+                <th class="r">MSRP JP</th>
+                <th class="r">Mejor Japón (Landed ARS)</th>
+                <th class="r">Mejor Local (ARS)</th>
+                <th>Veredicto</th>
+                <th class="r"><span class="sr-only">Acciones</span></th>
+              </tr>
+            </thead>
+            <tbody id="radar-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Mobile 390px stacked kit cards -->
+        <div id="radar-mobile-cards" class="mobile-cards-list"></div>
+
+        <div id="empty-filter-state" class="empty-state hidden">
+          <p id="empty-filter-msg">Ningún kit coincide con el filtro actual.</p>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-filters">Ver todos los kits</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Alertas recientes</h2>
+          <div class="toolbar">
+            <span class="kit-meta" id="last-run-label"></span>
+            <button type="button" id="btn-clear-alerts" class="btn btn-sm btn-ghost"><i data-lucide="trash-2" class="ic" aria-hidden="true"></i><span>Limpiar</span></button>
+          </div>
+        </div>
+        <div id="alerts-feed" class="alerts-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WATCHLIST -->
+    <section id="tab-watchlist" class="tab-panel" role="tabpanel">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Watchlist de Model Kits</h2>
+            <div id="watchlist-summary" class="kit-meta">Cargando kits...</div>
+          </div>
+          <button type="button" id="btn-open-kit-modal" class="btn btn-primary"><i data-lucide="plus" class="ic" aria-hidden="true"></i><span>Agregar Kit</span></button>
+        </div>
+
+        <div class="toolbar toolbar-spaced">
+          <div class="chips-scroll">
+            <div id="watchlist-chips" class="chip-group" role="group" aria-label="Filtrar watchlist"></div>
+          </div>
+          <input type="search" id="watchlist-search" class="table-filter-input" placeholder="Buscar kit en watchlist..." aria-label="Buscar kit en watchlist" />
+        </div>
+
+        <div class="table-wrap desktop-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Activo</th>
+                <th>Kit</th>
+                <th>Grado / Año</th>
+                <th class="r">MSRP (¥)</th>
+                <th>Caja</th>
+                <th>Fuentes de búsqueda</th>
+                <th class="r">Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="kits-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="watchlist-mobile-cards" class="mobile-cards-list"></div>
+
+        <div id="watchlist-empty" class="empty-state hidden">
+          <p>Ningún kit coincide con el filtro actual.</p>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-watchlist">Ver todos los kits</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TIENDAS -->
+    <section id="tab-stores" class="tab-panel" role="tabpanel">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Tiendas monitoreadas</h2>
+            <div id="stores-summary" class="kit-meta">Cargando tiendas...</div>
+          </div>
+          <button type="button" id="btn-open-store-modal" class="btn btn-primary"><i data-lucide="plus" class="ic" aria-hidden="true"></i><span>Agregar Tienda</span></button>
+        </div>
+
+        <div class="toolbar toolbar-spaced">
+          <div class="chips-scroll">
+            <div id="stores-chips" class="chip-group" role="group" aria-label="Filtrar tiendas"></div>
+          </div>
+          <input type="search" id="stores-search" class="table-filter-input" placeholder="Buscar tienda o dominio..." aria-label="Buscar tienda o dominio" />
+        </div>
+
+        <div class="stores-split">
+          <div id="stores-jp-col">
+            <div class="region-head">
+              <h3>Japón / Internacional</h3>
+              <span id="stores-jp-count" class="kit-meta"></span>
+            </div>
+            <div id="stores-jp-list" class="store-cards"></div>
+          </div>
+          <div id="stores-ar-col">
+            <div class="region-head">
+              <h3>Argentina (Locales y ML)</h3>
+              <span id="stores-ar-count" class="kit-meta"></span>
+            </div>
+            <div id="stores-ar-list" class="store-cards"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CALCULADORA LANDED -->
+    <section id="tab-calculator" class="tab-panel" role="tabpanel">
+      <div class="two-col">
+        <div class="panel">
+          <h2>Simulador rápido: ¿Importar o comprar local?</h2>
+          <form id="sim-form" class="form-grid" style="margin-top:0.85rem;">
+            <label>Cargar datos reales desde un kit de tu Watchlist
+              <select id="sim-kit-select">
+                <option value="">— Ingreso manual —</option>
+              </select>
+            </label>
+            <div class="inline-pair">
+              <label>Precio en origen
+                <input type="number" id="sim-price" placeholder="Ej: 3200 o 32" min="1" step="any" required />
+              </label>
+              <label>Moneda
+                <select id="sim-currency">
+                  <option value="JPY">¥ JPY (Yenes)</option>
+                  <option value="USD">US$ USD (Dólares)</option>
+                </select>
+              </label>
+            </div>
+            <label>Tienda / Canal de compra JP
+              <select id="sim-store-select"></select>
+            </label>
+            <div class="inline-pair">
+              <label>Tamaño de caja
+                <select id="sim-box">
+                  <option value="small">Chica</option>
+                  <option value="medium" selected>Mediana</option>
+                  <option value="large">Grande</option>
+                  <option value="xl">Extra Grande</option>
+                </select>
+              </label>
+              <label>Modalidad de envío
+                <select id="sim-mode">
+                  <option value="consolidated">Consolidado</option>
+                  <option value="individual">Individual</option>
+                </select>
+              </label>
+            </div>
+            <div class="inline-pair">
+              <label>Envío real (opcional)
+                <input type="number" id="sim-custom-ship" placeholder="Vacío = usa tabla" min="0" step="any" />
+              </label>
+              <label>Moneda del envío
+                <select id="sim-custom-ship-cur">
+                  <option value="JPY">¥ JPY</option>
+                  <option value="USD">US$ USD</option>
+                </select>
+              </label>
+            </div>
+            <label>Precio local en Argentina ($ ARS, opcional para comparar)
+              <input type="number" id="sim-local" value="" placeholder="Se autocompleta al elegir un kit o escribí uno" min="0" step="500" />
+            </label>
+            <button type="submit" class="btn btn-primary">Calcular desglose</button>
+          </form>
+          <div id="sim-result" class="sim-result"><span class="muted">Elegí un kit de tu Watchlist o escribí un precio para simular el costo puesto en Argentina.</span></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Parámetros de Importación y Cotización</h2>
+            <span id="dirty-landed" class="badge badge-warn hidden">Sin guardar</span>
+          </div>
+          <form id="landed-settings-form" class="form-grid" data-dirty-badge="dirty-landed">
+            <div class="settings-group">
+              <h3 class="group-title">1. Cotización y recargos</h3>
+              <div class="inline-pair">
+                <label>Dólar de referencia
+                  <select name="fx_mode">
+                    <option value="mep">Dólar MEP / Bolsa</option>
+                    <option value="card">Dólar Tarjeta</option>
+                    <option value="official">Dólar Oficial</option>
+                  </select>
+                </label>
+                <label>Recargo pago/proxy (%)
+                  <input type="number" name="payment_spread_pct" step="0.5" min="0" max="60" />
+                </label>
+              </div>
+              <details class="adv-details">
+                <summary>
+                  <span>Cotización manual fija (opcional)</span>
+                  <span class="details-hint">Configurar ▾</span>
+                </summary>
+                <div class="adv-body">
+                  <label class="toggle-inline">
+                    <input type="checkbox" name="manual_fx_override" />
+                    <span>Usar cotización manual fija</span>
+                  </label>
+                  <div class="inline-pair">
+                    <label>JPY / USD manual <input type="number" name="manual_jpy_per_usd" step="0.5" /></label>
+                    <label>ARS / USD manual <input type="number" name="manual_ars_per_usd" step="10" /></label>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="settings-group">
+              <h3 class="group-title">2. Proxy y envío por tamaño de caja</h3>
+              <div class="inline-pair">
+                <label>Proxy preferido
+                  <select name="proxy_name">
+                    <option value="JPFans">JPFans</option>
+                    <option value="Buyee">Buyee</option>
+                    <option value="ZenMarket">ZenMarket</option>
+                  </select>
+                </label>
+                <label>Modo por defecto
+                  <select name="shipping_mode">
+                    <option value="consolidated">Consolidado</option>
+                    <option value="individual">Individual</option>
+                  </select>
+                </label>
+              </div>
+              <div class="inline-pair">
+                <label>Comisión Proxy (¥) <input type="number" name="proxy_fee_jpy" step="50" /></label>
+                <label>Envío interno JP (¥) <input type="number" name="jp_domestic_shipping_jpy" step="50" /></label>
+              </div>
+              <div class="inline-pair">
+                <label>Caja Chica (USD) <input type="number" name="ship_cons_small" step="1" /></label>
+                <label>Caja Mediana (USD) <input type="number" name="ship_cons_medium" step="1" /></label>
+              </div>
+              <div class="inline-pair">
+                <label>Caja Grande (USD) <input type="number" name="ship_cons_large" step="1" /></label>
+                <label>Caja XL (USD) <input type="number" name="ship_cons_xl" step="1" /></label>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <h3 class="group-title">3. Régimen aduanero</h3>
+              <label>Régimen Argentina
+                <select name="customs_regime">
+                  <option value="puerta_a_puerta">Puerta a Puerta Correo AR (50% sobre excedente de USD 50)</option>
+                  <option value="courier_privado">Courier Privado / Pequeños Envíos (21% IVA)</option>
+                  <option value="custom">Personalizado (% y franquicia manual)</option>
+                </select>
+              </label>
+              <label>Tasa gestión Correo / Aduana ($ ARS)
+                <input type="number" name="customs_handling_ars" step="500" />
+              </label>
+              <details class="adv-details" id="custom-customs-details">
+                <summary>
+                  <span>Valores de régimen personalizado</span>
+                  <span class="details-hint">Editar ▾</span>
+                </summary>
+                <div class="adv-body">
+                  <div class="inline-pair">
+                    <label>Arancel manual (%) <input type="number" name="customs_tax_pct" step="1" /></label>
+                    <label>Franquicia exenta (USD) <input type="number" name="customs_exempt_usd" step="5" /></label>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <button type="submit" class="btn btn-primary">Guardar parámetros</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: CONFIGURACIÓN E IA -->
+    <section id="tab-settings" class="tab-panel" role="tabpanel">
+      <div class="kpi-strip" id="settings-summary-strip"></div>
+
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Canales de Notificación</h2>
+            <button type="button" id="btn-open-channel-modal" class="btn btn-primary btn-sm"><i data-lucide="plus" class="ic" aria-hidden="true"></i><span>Agregar Canal</span></button>
+          </div>
+          <p class="muted" style="margin-top:0;">Configurá Discord, Telegram, ntfy.sh, Webhook JSON o Email en segundos y probalos en vivo.</p>
+          <div id="channels-list" class="store-cards"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Google AI Studio (Gemini)</h2>
+            <div class="row-actions">
+              <span id="dirty-ai" class="badge badge-warn hidden">Sin guardar</span>
+              <span id="ai-key-status" class="badge badge-muted">Sin API Key</span>
+            </div>
+          </div>
+          <form id="ai-settings-form" class="form-grid" data-dirty-badge="dirty-ai">
+            <label class="toggle-inline">
+              <input type="checkbox" name="enabled" />
+              <span>Habilitar IA (queries por plataforma + validación en lote con caché SQLite)</span>
+            </label>
+            <label class="toggle-inline">
+              <input type="checkbox" name="only_ambiguous_to_ai" />
+              <span>Modo ahorro máximo: solo enviar marketplaces/casos ambiguos a IA (tiendas oficiales = 0 tokens)</span>
+            </label>
+            <label>Modelo Gemini (Free Tier)
+              <select name="model">
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen (Recomendado · Free Tier)</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra rápido)</option>
+                <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Liviano)</option>
+              </select>
+            </label>
+            <label>API Key de Google AI Studio
+              <input type="password" name="api_key" placeholder="AIza... (dejá vacío para conservar la actual)" autocomplete="off" />
+            </label>
+            <div class="inline-pair">
+              <label>Lote por llamada <input type="number" name="batch_size" min="5" max="40" /></label>
+              <label>Tope llamadas/día <input type="number" name="daily_call_limit" min="10" max="1500" /></label>
+            </div>
+            <button type="submit" class="btn btn-primary">Guardar IA</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="two-col" style="margin-top:1rem;">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Horarios de Escaneo Automático</h2>
+            <span id="dirty-schedule" class="badge badge-warn hidden">Sin guardar</span>
+          </div>
+          <form id="schedule-form" class="form-grid" data-dirty-badge="dirty-schedule">
+            <label class="toggle-inline">
+              <input type="checkbox" name="enabled" />
+              <span>Activar escaneo automático diario</span>
+            </label>
+            <label>Horarios (formato HH:MM separados por coma)
+              <input type="text" name="hours" placeholder="08:00, 14:00, 20:00" />
+            </label>
+            <label>Zona horaria
+              <input type="text" name="timezone" value="America/Argentina/Buenos_Aires" />
+            </label>
+            <button type="submit" class="btn btn-primary">Guardar horarios</button>
+          </form>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Reglas y Umbrales de Arbitraje</h2>
+            <span id="dirty-rules" class="badge badge-warn hidden">Sin guardar</span>
+          </div>
+          <form id="rules-form" class="form-grid" data-dirty-badge="dirty-rules">
+            <div class="settings-group">
+              <h3 class="group-title">🇦🇷 Reglas de Argentina (foco principal)</h3>
+              <div class="inline-pair">
+                <label>Margen "Conviene Local AR" (%)
+                  <input type="number" name="local_beats_import_margin_pct" step="1" />
+                </label>
+                <label>Oferta / Arbitraje entre tiendas AR (%)
+                  <input type="number" name="ar_arbitrage_discount_pct" step="1" />
+                </label>
+              </div>
+            </div>
+            <details class="adv-details">
+              <summary>
+                <span>🇯🇵 Excepcionales en Japón (importación)</span>
+                <span class="details-hint">Umbrales JP ▾</span>
+              </summary>
+              <div class="adv-body">
+                <div class="inline-pair">
+                  <label>Liquidación MSRP máx. (ej. 0.72)
+                    <input type="number" name="msrp_max_ratio" step="0.02" min="0.2" max="1.0" />
+                  </label>
+                  <label>Oportunidad JP vs AR (%)
+                    <input type="number" name="deal_vs_ar_discount_pct" step="1" />
+                  </label>
+                </div>
+                <label>Arbitraje entre tiendas JP mín. (%)
+                  <input type="number" name="jp_arbitrage_discount_pct" step="1" />
+                </label>
+              </div>
+            </details>
+            <details class="adv-details">
+              <summary>
+                <span>Antispam y re-alertas</span>
+                <span id="antispam-summary-pill" class="badge badge-muted">24h · 10%</span>
+              </summary>
+              <div class="adv-body">
+                <div class="inline-pair">
+                  <label>Cooldown antispam (horas)
+                    <input type="number" name="cooldown_hours" step="1" />
+                  </label>
+                  <label>Baja extra para re-alertar (%)
+                    <input type="number" name="min_drop_retrigger_pct" step="1" />
+                  </label>
+                </div>
+              </div>
+            </details>
+            <button type="submit" class="btn btn-primary">Guardar reglas</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top:1rem;">
+        <div class="panel-head">
+          <h2>Historial de Corridas y Respaldo</h2>
+          <div class="row-actions">
+            <span id="runs-count-badge" class="badge badge-muted">0 corridas</span>
+            <a class="btn btn-sm" href="/api/backup/db" title="Descargar copia consistente de la base de datos SQLite">
+              <i data-lucide="download" class="ic" aria-hidden="true"></i>
+              <span>Backup BD (.db)</span>
+            </a>
+          </div>
+        </div>
+        <div class="table-wrap desktop-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Disparo</th>
+                <th>Estado</th>
+                <th class="r">Kits / Consultas</th>
+                <th class="r">Listados</th>
+                <th class="r">Alertas</th>
+                <th class="r">IA</th>
+                <th class="r">Duración</th>
+                <th>Inicio</th>
+              </tr>
+            </thead>
+            <tbody id="runs-tbody"></tbody>
+          </table>
+        </div>
+        <div id="runs-mobile-cards" class="mobile-cards-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: AGREGAR / EDITAR KIT -->
+  <dialog id="modal-kit" class="modal">
+    <form id="form-kit" class="form-grid">
+      <h3 id="modal-kit-title">Agregar Model Kit</h3>
+      <input type="hidden" name="id" />
+      <label>Nombre del Kit
+        <div style="display:flex; gap:6px;">
+          <input type="text" name="name" required placeholder="Ej: RG Hi-Nu Gundam" style="flex:1;" />
+          <button type="button" class="btn btn-sm btn-primary" id="btn-ai-optimize-kit" title="Usa 1 llamada IA (cacheada) para armar las mejores búsquedas en JP/EN/AR y traer MSRP Bandai">✨ Optimizar IA</button>
+        </div>
+      </label>
+      <div class="inline-pair">
+        <label>Grado
+          <select name="grade">
+            <option>HG</option><option selected>RG</option><option>MG</option>
+            <option>PG</option><option>FM</option><option>SD</option><option>30MM</option><option>OTHER</option>
+          </select>
+        </label>
+        <label>Escala <input type="text" name="scale" value="1/144" /></label>
+      </div>
+      <div class="inline-pair">
+        <label>Año de molde <input type="number" name="mold_year" placeholder="2021" /></label>
+        <label>MSRP Oficial Bandai (¥)
+          <div style="display:flex; gap:6px;">
+            <input type="number" name="msrp_jpy" id="kit-msrp-input" value="0" min="0" required style="flex:1;" />
+            <button type="button" class="btn btn-sm" id="btn-lookup-msrp" title="Consultar precio oficial Bandai">↻ Bandai</button>
+          </div>
+        </label>
+      </div>
+      <label>URL ficha oficial bandai-hobby.net (opcional para traer MSRP exacto)
+        <input type="url" id="kit-bandai-url" placeholder="https://bandai-hobby.net/item/..." />
+      </label>
+      <div class="inline-pair">
+        <label>Tamaño de caja
+          <select name="box_tier">
+            <option value="small">Chica (HG / RG chico)</option>
+            <option value="medium" selected>Mediana (RG / HG grande)</option>
+            <option value="large">Grande (RG Sazabi / MG)</option>
+            <option value="xl">Extra Grande (MG Ver.Ka / PG)</option>
+          </select>
+        </label>
+        <label>Precio objetivo local AR (ARS, opcional)
+          <input type="number" name="target_ars_local" min="0" step="1000" placeholder="Ej: 150000" />
+        </label>
+      </div>
+      <details class="adv-details" id="kit-queries-details" open>
+        <summary>
+          <span>Consultas por plataforma y filtros</span>
+          <span class="details-hint">JP / EN / AR ▾</span>
+        </summary>
+        <div class="adv-body">
+          <label>Japón nativo — Mercari / Suruga-ya / JDirect (coma)
+            <input type="text" name="queries_jp" placeholder="Se autocompleta con ✨ Optimizar IA" />
+          </label>
+          <label>Internacional / EN — HLJ / Amazon JP / Mandarake (coma)
+            <input type="text" name="queries_en" placeholder="Se autocompleta con ✨ Optimizar IA" />
+          </label>
+          <label>Argentina — Mercado Libre / Tiendanube / Locales (coma)
+            <input type="text" name="queries_ar" placeholder="Se autocompleta con ✨ Optimizar IA" />
+          </label>
+          <label>Palabras obligatorias (coma) <input type="text" name="required_keywords" placeholder="hi-nu, rg" /></label>
+          <label>Palabras excluidas (coma) <input type="text" name="excluded_keywords" placeholder="mg, decal, hyper mega, metal" /></label>
+        </div>
+      </details>
+      <label>Notas <textarea name="notes" rows="2"></textarea></label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-kit').close()">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="btn-save-kit">Guardar Kit</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: AGREGAR TIENDA -->
+  <dialog id="modal-store" class="modal">
+    <form id="form-store" class="form-grid">
+      <h3>Agregar Nueva Tienda</h3>
+      <label>Nombre visible <input type="text" name="name" required placeholder="Ej: Mi Tienda Gunpla AR" /></label>
+      <label>Identificador (slug) <input type="text" name="slug" required placeholder="mi_tienda_ar" /></label>
+      <div class="inline-pair">
+        <label>Región
+          <select name="region"><option value="AR">Argentina (AR)</option><option value="JP">Japón / Intl (JP)</option></select>
+        </label>
+        <label>Moneda
+          <select name="currency"><option value="ARS">ARS</option><option value="JPY">JPY</option><option value="USD">USD</option></select>
+        </label>
+      </div>
+      <label>Plataforma / Adaptador
+        <select name="adapter" id="store-adapter-select"></select>
+      </label>
+      <label>URL Base <input type="url" name="base_url" required placeholder="https://www.mitienda.com.ar" /></label>
+      <label>URL de búsqueda (opcional, usar {query})
+        <input type="text" name="search_url_template" placeholder="https://www.mitienda.com.ar/search/?q={query}" />
+      </label>
+      <label class="toggle-inline">
+        <input type="checkbox" name="supports_free_shipping" />
+        <span>Ofrece envío internacional gratis</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-store').close()">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Agregar Tienda</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: AGREGAR / EDITAR CANAL -->
+  <dialog id="modal-channel" class="modal">
+    <form id="form-channel" class="form-grid">
+      <h3 id="modal-channel-title">Nuevo Canal de Alertas</h3>
+      <input type="hidden" name="id" />
+      <label>Nombre del canal <input type="text" name="name" required placeholder="Ej: Discord Gunpla" /></label>
+      <div class="inline-pair">
+        <label>Tipo
+          <select name="channel_type" id="channel-type-select">
+            <option value="discord">Discord Webhook</option>
+            <option value="telegram">Telegram Bot</option>
+            <option value="ntfy">ntfy.sh (Push móvil/PC)</option>
+            <option value="webhook">Webhook JSON genérico</option>
+            <option value="email">Email (SMTP)</option>
+          </select>
+        </label>
+        <label>Severidad mínima
+          <select name="min_severity">
+            <option value="deal">Todas las ofertas (deal + hot)</option>
+            <option value="hot">Solo oportunidades fuertes (hot)</option>
+          </select>
+        </label>
+      </div>
+      <div id="channel-dynamic-fields" class="form-grid"></div>
+      <div class="alert-types-box">
+        <div class="alert-types-head">
+          <span class="group-title" style="margin:0;">¿Qué avisos enviar a este canal?</span>
+          <div class="preset-row">
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-preset-ar-min">Solo mínimos AR</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-preset-ar">Solo Argentina</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-preset-ar-jp">AR + Excep. JP</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="btn-preset-all">Todos</button>
+          </div>
+        </div>
+        <div class="alert-group-label">🇦🇷 Ofertas en Argentina (foco principal)</div>
+        <div class="alert-types-list">
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="local_all_time_low" checked />
+            <span><strong>📉 Mínimo histórico en Argentina</strong><small>Cuando el mejor precio local en AR baja a un nuevo récord</small></span>
+          </label>
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="local_beats_import" checked />
+            <span><strong>🇦🇷 Conviene Local AR vs Importar</strong><small>Tienda en Argentina igual o más barata que traerlo de Japón</small></span>
+          </label>
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="local_arbitrage" checked />
+            <span><strong>🏷️ Oferta / Arbitraje entre tiendas AR</strong><small>Una tienda argentina mucho más barata que el resto de AR</small></span>
+          </label>
+        </div>
+        <div class="alert-group-label" style="margin-top:0.2rem;">🇯🇵 Casos excepcionales en Japón (importación)</div>
+        <div class="alert-types-list">
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="all_time_low" />
+            <span><strong>✈️ Mínimo histórico en Japón</strong><small>Nuevo récord de precio Landed en JP para ese kit</small></span>
+          </label>
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="msrp_drop" />
+            <span><strong>🔥 Liquidación vs MSRP Bandai</strong><small>Remate en Japón muy debajo del precio oficial de lista</small></span>
+          </label>
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="deal_vs_ar" />
+            <span><strong>💎 Brecha JP vs AR</strong><small>Importar sale mucho más barato que la mediana de Argentina</small></span>
+          </label>
+          <label class="alert-type-row">
+            <input type="checkbox" name="alert_types" value="jp_arbitrage" />
+            <span><strong>⚡ Arbitraje en Japón</strong><small>Una tienda JP muy por debajo de la mediana de otras JP</small></span>
+          </label>
+        </div>
+        <div class="kit-meta">Los avisos que destildes no se enviarán a este canal, pero seguirán visibles en el Radar web.</div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-channel').close()">Cancelar</button>
+        <button type="submit" class="btn btn-primary" id="btn-save-channel">Crear Canal</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: CONFIGURAR API MERCADO LIBRE + BARRIDO GENERAL -->
+  <dialog id="modal-ml-api" class="modal">
+    <form id="form-ml-api" class="form-grid">
+      <div class="panel-head" style="margin-bottom:0;">
+        <h3>Mercado Libre AR · API y Barrido General</h3>
+        <span id="ml-key-badge" class="badge badge-muted">Sin API</span>
+      </div>
+      <input type="hidden" name="store_id" />
+      <label>Proveedor de consultas ML
+        <select name="provider" id="ml-provider-select">
+          <option value="serpapi">SerpApi · engine=mercado_libre (Recomendado · 250/mes gratis)</option>
+          <option value="apify">Apify (karamelo/mercadolibre-scraper)</option>
+          <option value="none">Sin API (desactivado)</option>
+        </select>
+      </label>
+      <label id="ml-serpapi-field">SerpApi API Key (<a class="link" href="https://serpapi.com/manage-api-key" target="_blank" rel="noopener">obtener gratis ↗</a>)
+        <input type="password" name="serpapi_key" placeholder="Pegá tu SerpApi key (dejá vacío para conservar la actual)" autocomplete="off" />
+      </label>
+      <label id="ml-apify-field" class="hidden">Apify API Token
+        <input type="password" name="apify_token" placeholder="apify_api_... (dejá vacío para conservar el actual)" autocomplete="off" />
+      </label>
+      <div class="settings-group" style="padding-top:0.25rem;">
+        <h3 class="group-title">Modo Barrido General (Catalog Sweep)</h3>
+        <label class="toggle-inline">
+          <input type="checkbox" name="sweep_mode" id="ml-sweep-mode" checked />
+          <span>Hacer 2–3 búsquedas amplias y cruzar en local contra toda tu Watchlist (ahorra ~80% de cuota)</span>
+        </label>
+        <label>Búsquedas amplias (separadas por coma)
+          <input type="text" name="sweep_queries" id="ml-sweep-queries" placeholder="bandai gunpla, gundam model kit, bandai rg hg" />
+        </label>
+        <div class="inline-pair">
+          <label>Intervalo mínimo entre barridos (horas)
+            <input type="number" name="sweep_interval_hours" id="ml-sweep-interval" min="1" max="168" value="12" />
+          </label>
+          <label>Orden SerpApi (opcional)
+            <select name="serpapi_sort">
+              <option value="">Relevancia (default)</option>
+              <option value="price_asc">Menor precio primero</option>
+              <option value="price_desc">Mayor precio primero</option>
+            </select>
+          </label>
+        </div>
+        <div id="ml-quota-estimate" class="sim-foot" style="border-top:none; padding-top:0;"></div>
+        <div id="ml-sweep-cache-info" class="kit-meta"></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-ml-api').close()">Cancelar</button>
+        <button type="button" class="btn" id="btn-ml-run-sweep">Ejecutar barrido ahora</button>
+        <button type="submit" class="btn btn-primary">Guardar y activar ML</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: HISTORIAL Y PUBLICACIONES DEL KIT -->
+  <dialog id="modal-history" class="modal modal-wide">
+    <div class="panel-head">
+      <h2 id="kit-detail-title" style="margin:0; font-size:1.05rem;">Historial de precios</h2>
+      <button type="button" id="btn-close-detail" class="btn btn-ghost btn-sm" aria-label="Cerrar historial">✕ Cerrar</button>
+    </div>
+    <div class="chart-box">
+      <canvas id="kit-history-chart"></canvas>
+    </div>
+    <h3 style="margin-top:1.1rem;">Publicaciones activas detectadas</h3>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Tienda / Vendedor</th>
+            <th>Título</th>
+            <th class="r">Origen</th>
+            <th class="r">Base (ARS)</th>
+            <th class="r">Landed (ARS)</th>
+            <th>Validación IA</th>
+            <th class="r">Links</th>
+          </tr>
+        </thead>
+        <tbody id="kit-listings-tbody"></tbody>
+      </table>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+</body>
+</html>

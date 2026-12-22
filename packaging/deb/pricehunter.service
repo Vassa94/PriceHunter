@@ -1,0 +1,24 @@
+[Unit]
+Description=PriceHunter - Monitor y Arbitraje de Precios de Model Kits (JP <-> AR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricehunter
+Group=pricehunter
+WorkingDirectory=/var/lib/pricehunter
+EnvironmentFile=-/etc/pricehunter/pricehunter.env
+ExecStart=/opt/pricehunter/venv/bin/pricehunter serve
+Restart=on-failure
+RestartSec=5
+
+# Endurecimiento básico
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pricehunter
+
+[Install]
+WantedBy=multi-user.target

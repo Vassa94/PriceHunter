@@ -1,0 +1,457 @@
+"""Pruebas de integración de la API REST, Dashboard Web y payloads de notificación."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from pricehunter.config import RuntimeConfig
+from pricehunter.services.notifiers import build_discord_payload, build_telegram_text
+from pricehunter.web.app import create_app
+
+
+def _make_client(tmp_path: Path) -> TestClient:
+    cfg = RuntimeConfig(
+        host="127.0.0.1",
+        port=8765,
+        data_dir=tmp_path,
+        db_path=tmp_path / "web_test.db",
+        log_level="WARNING",
+        env_gemini_api_key="",
+        disable_scheduler=True,
+    )
+    return TestClient(create_app(cfg))
+
+
+def test_dashboard_and_seed_endpoints(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert "PriceHunter" in r_html.text
+
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["status"] == "ok"
+
+        r_over = client.get("/api/overview")
+        assert r_over.status_code == 200
+        data = r_over.json()
+        assert data["kpis"]["kits_total"] == 7
+        assert data["kpis"]["stores_total"] >= 15
+
+
+def test_kits_stores_channels_and_simulator_crud(tmp_path: Path):
+    with _make_client(tmp_path) as client:
+        # 1. Crear y borrar un kit
+        r_k = client.post(
+            "/api/kits",
+            json={
+                "name": "RG 1/144 Hi-Nu Gundam",
+                "grade": "RG",
+                "scale": "1/144",
+                "mold_year": 2021,
+                "msrp_jpy": 4950,
+                "box_tier": "large",
+                "queries_jp": ["RG 1/144 Hi-νガンダム"],
+                "queries_en": ["RG Hi-Nu Gundam"],
+            },
+        )
+        assert r_k.status_code == 201
+        kit_id = r_k.json()["id"]
+        assert client.get(f"/api/kits/{kit_id}/history").status_code == 200
+        assert client.delete(f"/api/kits/{kit_id}").status_code == 200
+
+        # 2. Agregar una tienda personalizada Tiendanube y destildarla/tildarla
+        r_s = client.post(
+            "/api/stores",
+            json={
+                "slug": "mi_tienda_gunpla",
+                "name": "Mi Tienda Gunpla AR",
+                "region": "AR",
+                "currency": "ARS",
+                "adapter": "tiendanube",
+                "base_url": "https://mitienda.example.com.ar",
+            },
+        )
+        assert r_s.status_code == 201
+        store_id = r_s.json()["id"]
+        assert client.patch(f"/api/stores/{store_id}", json={"enabled": False}).status_code == 200
+        stores = client.get("/api/stores").json()
+        created = next(s for s in stores if s["id"] == store_id)
+        assert created["enabled"] is False
+        assert client.delete(f"/api/stores/{store_id}").status_code == 200
+
+        # 3. Crear canal Discord + comprobar enmascaramiento de API Key de IA
+        r_c = client.post(
+            "/api/channels",
+            json={
+                "name": "Discord Ofertas",
+                "channel_type": "discord",
+                "min_severity": "deal",
+                "config_json": {"webhook_url": "https://discord.com/api/webhooks/123/abc"},
+            },
+        )
+        assert r_c.status_code == 201
+        assert len(client.get("/api/channels").json()) == 1
+
+        client.put("/api/settings/ai", json={"enabled": True, "api_key": "AIzaSecretTest", "model": "gemini-4-hydrogen"})
+        ai_settings = client.get("/api/settings").json()["ai"]
+        assert ai_settings["has_api_key"] is True
+        assert ai_settings["api_key"] == ""
+
+        # 4. Simulador Landed Cost (caso Sazabi Fukuoka)
+        sim = client.post(
+            "/api/landed/simulate",
+            json={"price_jpy": 9200, "box_tier": "large", "store_adapter": "surugaya_jp", "local_ar_price": 98855},
+        ).json()
+        assert sim["price_ars_landed"] > sim["price_ars_base"]
+        assert "recommendation" in sim
+
+
+def test_notification_payload_formatters():
+    sample = {
+        "title": "🔥 Liquidación -47% MSRP: HGCE Immortal Justice",
+        "summary": "Suruga-ya vía Mercari JP a ¥1.400",
+        "alert_type": "msrp_drop",
+        "store_name": "Mercari Japan",
+        "seller_name": "Suruga-ya",
+        "price_ars_base": 15186,
+        "price_ars_landed": 36000,
+        "reference_ars": 120000,
+        "savings_pct": 70.0,
+        "url": "https://jp.mercari.com/shops/product/abc",
+        "proxy_url": "https://www.jpfans.com/search?keyword=abc",
+    }
+    discord = build_discord_payload(sample)
+    assert discord["embeds"][0]["title"] == sample["title"]
+    assert "Abrir en Proxy" in discord["embeds"][0]["fields"][-1]["value"]
+
+    tg = build_telegram_text(sample)
+    assert "<b>🔥 Liquidación" in tg
+    assert "Abrir en Proxy" in tg
+
+
+def test_channel_alert_type_filtering_and_edit_preserves_secret(tmp_path: Path):
+    import json
+    from pricehunter.db.database import Database
+    from pricehunter.services.notifiers import NotificationDispatcher
+
+    with _make_client(tmp_path) as client:
+        r = client.post(
+            "/api/channels",
+            json={
+                "name": "Capitan Noa",
+                "channel_type": "discord",
+                "min_severity": "deal",
+                "config_json": {
+                    "webhook_url": "https://discord.com/api/webhooks/999/secret-token",
+                    "alert_types": ["all_time_low", "local_beats_import"],
+                },
+            },
+        )
+        assert r.status_code == 201
+        ch_id = r.json()["id"]
+
+        # GET enmascara el webhook_url y expone alert_types
+        ch = client.get("/api/channels").json()[0]
+        assert ch["config_json"]["webhook_url"] == ""
+        assert ch["config_json"]["has_webhook_url"] is True
+        assert ch["alert_types"] == ["all_time_low", "local_beats_import"]
+
+        # PATCH cambia filtros a solo all_time_low SIN reenviar el webhook_url -> no debe borrarlo
+        rp = client.patch(
+            f"/api/channels/{ch_id}",
+            json={"config_json": {"alert_types": ["all_time_low"], "webhook_url": ""}},
+        )
+        assert rp.status_code == 200
+        ch2 = client.get("/api/channels").json()[0]
+        assert ch2["alert_types"] == ["all_time_low"]
+        assert ch2["config_json"]["has_webhook_url"] is True
+
+    # Verificar preservación real en SQLite y filtrado en NotificationDispatcher
+    db = Database(tmp_path / "web_test.db")
+    with db.connect() as conn:
+        raw_ch = dict(conn.execute("SELECT * FROM notification_channels WHERE id = ?", (ch_id,)).fetchone())
+    saved_cfg = json.loads(raw_ch["config_json"])
+    assert saved_cfg["webhook_url"] == "https://discord.com/api/webhooks/999/secret-token"
+    assert NotificationDispatcher.channel_accepts_alert(raw_ch, {"alert_type": "all_time_low", "severity": "hot"}) is True
+    assert NotificationDispatcher.channel_accepts_alert(raw_ch, {"alert_type": "deal_vs_ar", "severity": "hot"}) is False
+    assert NotificationDispatcher.channel_accepts_alert(raw_ch, {"alert_type": "local_beats_import", "severity": "hot"}) is False
+
+    # Formato Discord para all_time_low
+    atl_payload = build_discord_payload(
+        {
+            "title": "📉 Mínimo histórico (-14%): RG 1/144 Gundam Epyon",
+            "summary": "Nuevo mejor precio en Amazon Japan",
+            "alert_type": "all_time_low",
+            "store_name": "Amazon Japan",
+            "price_original": 4200,
+            "currency": "JPY",
+            "price_ars_base": 51000,
+            "price_ars_landed": 135000,
+            "reference_ars": 157000,
+            "savings_pct": 14.0,
+        }
+    )
+    field_names = [f["name"] for f in atl_payload["embeds"][0]["fields"]]
+    assert "Mínimo anterior JP" in field_names
+    assert "Baja vs récord" in field_names
+
+
+def test_all_time_low_triggers_when_new_scan_beats_prior_snapshot(tmp_path: Path):
+    from pricehunter.db.database import Database
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.alert_engine import AlertEngine
+
+    db = Database(tmp_path / "atl.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        kit_id = int(conn.execute("SELECT id FROM kits WHERE name LIKE '%Epyon%'").fetchone()["id"])
+        store_id = int(conn.execute("SELECT id FROM stores WHERE slug = 'amazon_jp'").fetchone()["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO listings (
+                kit_id, store_id, external_id, url, title, price_original, currency,
+                price_ars_base, price_ars_landed, is_valid_match, is_authentic_bandai,
+                condition, in_stock, first_seen_at, last_seen_at, is_active
+            ) VALUES (?, ?, 'B0EPYON', 'https://amazon.co.jp/dp/B0EPYON', 'RG 1/144 Gundam Epyon',
+                      4200, 'JPY', 51000, 135000, 1, 1, 'new_unbuilt', 1,
+                      '2026-12-22T10:00:00+00:00', '2026-12-22T15:00:00+00:00', 1)
+            """,
+            (kit_id, store_id),
+        )
+        listing_id = int(cur.lastrowid)
+        # Snapshot anterior del historial (antes del escaneo actual) a $157.000
+        conn.execute(
+            """
+            INSERT INTO price_snapshots (
+                listing_id, kit_id, store_id, price_original, currency,
+                price_ars_base, price_ars_landed, in_stock, captured_at
+            ) VALUES (?, ?, ?, 6000, 'JPY', 73000, 157000, 1, '2026-12-22T10:00:00+00:00')
+            """,
+            (listing_id, kit_id, store_id),
+        )
+        # Snapshot insertado durante el escaneo actual a $135.000
+        conn.execute(
+            """
+            INSERT INTO price_snapshots (
+                listing_id, kit_id, store_id, price_original, currency,
+                price_ars_base, price_ars_landed, in_stock, captured_at
+            ) VALUES (?, ?, ?, 4200, 'JPY', 51000, 135000, 1, '2026-12-22T15:00:05+00:00')
+            """,
+            (listing_id, kit_id, store_id),
+        )
+
+    engine = AlertEngine(db)
+    alerts = engine.evaluate_kit(kit_id, scan_started_at="2026-12-22T15:00:00+00:00")
+    atl_alerts = [a for a in alerts if a["alert_type"] == "all_time_low"]
+    assert len(atl_alerts) == 1
+    assert atl_alerts[0]["reference_ars"] == 157000.0
+    assert atl_alerts[0]["savings_pct"] == 14.0
+
+    # Siguiente corrida al mismo precio ($135.000) ya NO debe volver a disparar all_time_low
+    alerts_next = engine.evaluate_kit(kit_id, scan_started_at="2026-12-22T16:00:00+00:00")
+    assert not any(a["alert_type"] == "all_time_low" for a in alerts_next)
+
+
+def test_argentina_first_local_all_time_low_and_local_arbitrage(tmp_path: Path):
+    from pricehunter.db.database import Database
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.alert_engine import AlertEngine
+
+    db = Database(tmp_path / "ar_first.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        kit_id = int(conn.execute("SELECT id FROM kits WHERE name LIKE '%God Gundam%'").fetchone()["id"])
+        conn.execute("UPDATE stores SET enabled = 1 WHERE slug IN ('gundamstore_ar', 'mercadolibre_ar', 'amazon_jp')")
+        ar_store1 = int(conn.execute("SELECT id FROM stores WHERE slug = 'gundamstore_ar'").fetchone()["id"])
+        ar_store2 = int(conn.execute("SELECT id FROM stores WHERE slug = 'mercadolibre_ar'").fetchone()["id"])
+        jp_store = int(conn.execute("SELECT id FROM stores WHERE slug = 'amazon_jp'").fetchone()["id"])
+
+        # Japón más barato ($95k landed) para comprobar que local_all_time_low igual se dispara cuando baja en AR
+        conn.execute(
+            """
+            INSERT INTO listings (
+                kit_id, store_id, external_id, url, title, price_original, currency,
+                price_ars_base, price_ars_landed, is_valid_match, is_authentic_bandai,
+                condition, in_stock, first_seen_at, last_seen_at, is_active
+            ) VALUES (?, ?, 'JP1', 'https://amazon.co.jp/dp/JP1', 'RG 1/144 God Gundam',
+                      3850, 'JPY', 45000, 95000, 1, 1, 'new_unbuilt', 1,
+                      '2026-12-22T10:00:00+00:00', '2026-12-22T15:00:00+00:00', 1)
+            """,
+            (kit_id, jp_store),
+        )
+        # Tienda AR 1 baja de $145.000 a $115.000 mientras ML AR pide $175.000
+        cur_ar1 = conn.execute(
+            """
+            INSERT INTO listings (
+                kit_id, store_id, external_id, url, title, price_original, currency,
+                price_ars_base, price_ars_landed, is_valid_match, is_authentic_bandai,
+                condition, in_stock, first_seen_at, last_seen_at, is_active
+            ) VALUES (?, ?, 'AR1', 'https://gundamstoreargentina.com/god', 'RG 1/144 God Gundam',
+                      115000, 'ARS', 115000, 115000, 1, 1, 'new_unbuilt', 1,
+                      '2026-12-22T10:00:00+00:00', '2026-12-22T15:00:00+00:00', 1)
+            """,
+            (kit_id, ar_store1),
+        )
+        ar1_id = int(cur_ar1.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO listings (
+                kit_id, store_id, external_id, url, title, price_original, currency,
+                price_ars_base, price_ars_landed, is_valid_match, is_authentic_bandai,
+                condition, in_stock, first_seen_at, last_seen_at, is_active
+            ) VALUES (?, ?, 'AR2', 'https://mercadolibre.com.ar/god', 'RG 1/144 God Gundam',
+                      175000, 'ARS', 175000, 175000, 1, 1, 'new_unbuilt', 1,
+                      '2026-12-22T10:00:00+00:00', '2026-12-22T15:00:00+00:00', 1)
+            """,
+            (kit_id, ar_store2),
+        )
+        # Snapshot anterior AR a $145.000 y nuevo snapshot AR a $115.000
+        conn.execute(
+            """
+            INSERT INTO price_snapshots (
+                listing_id, kit_id, store_id, price_original, currency,
+                price_ars_base, price_ars_landed, in_stock, captured_at
+            ) VALUES (?, ?, ?, 145000, 'ARS', 145000, 145000, 1, '2026-12-22T10:00:00+00:00')
+            """,
+            (ar1_id, kit_id, ar_store1),
+        )
+        conn.execute(
+            """
+            INSERT INTO price_snapshots (
+                listing_id, kit_id, store_id, price_original, currency,
+                price_ars_base, price_ars_landed, in_stock, captured_at
+            ) VALUES (?, ?, ?, 115000, 'ARS', 115000, 115000, 1, '2026-12-22T15:00:05+00:00')
+            """,
+            (ar1_id, kit_id, ar_store1),
+        )
+
+    alerts = AlertEngine(db).evaluate_kit(kit_id, scan_started_at="2026-12-22T15:00:00+00:00")
+    by_type = {a["alert_type"]: a for a in alerts}
+    assert "local_all_time_low" in by_type
+    assert by_type["local_all_time_low"]["price_ars_base"] == 115000.0
+    assert by_type["local_all_time_low"]["reference_ars"] == 145000.0
+    assert "local_arbitrage" in by_type
+    assert by_type["local_arbitrage"]["savings_pct"] >= 30.0
+    assert "all_time_low" not in by_type
+
+
+def test_audit_patches_backup_paused_filters_and_deactivate_empty(tmp_path: Path):
+    from pricehunter.db.database import Database
+    from pricehunter.services.scanner import ScanService
+
+    with _make_client(tmp_path) as client:
+        # 1. Backup SQLite consistente en caliente
+        r_bk = client.get("/api/backup/db")
+        assert r_bk.status_code == 200
+        assert r_bk.content.startswith(b"SQLite format 3\x00")
+        assert "pricehunter-backup-" in r_bk.headers.get("content-disposition", "")
+
+        # 2. Kit pausado no debe aparecer en comparaciones del Radar
+        kits = client.get("/api/kits").json()
+        first_kit = dict(kits[0])
+        first_kit["enabled"] = False
+        assert client.put(f"/api/kits/{first_kit['id']}", json=first_kit).status_code == 200
+        over = client.get("/api/overview").json()
+        assert all(c["kit"]["id"] != first_kit["id"] for c in over["comparisons"])
+        assert over["kpis"]["kits_enabled"] == over["kpis"]["kits_total"] - 1
+
+        # 3. Simulador respeta local_beats_import_margin_pct configurado en alert_rules
+        client.put("/api/settings/alert_rules", json={"local_beats_import_margin_pct": 15.0})
+        sim = client.post(
+            "/api/landed/simulate",
+            json={"price_jpy": 3000, "box_tier": "medium", "store_adapter": "amazon_jp", "local_ar_price": 100000},
+        ).json()
+        assert sim["local_margin_pct"] == 15.0
+
+    # 4. _deactivate_missing con lista vacía debe desactivar publicaciones agotadas
+    db = Database(tmp_path / "web_test.db")
+    with db.connect() as conn:
+        k_id = int(conn.execute("SELECT id FROM kits WHERE enabled = 1 LIMIT 1").fetchone()["id"])
+        s_id = int(conn.execute("SELECT id FROM stores WHERE enabled = 1 LIMIT 1").fetchone()["id"])
+        conn.execute(
+            """
+            INSERT INTO listings (
+                kit_id, store_id, external_id, url, title, price_original, currency,
+                price_ars_base, price_ars_landed, is_valid_match, is_authentic_bandai,
+                condition, in_stock, first_seen_at, last_seen_at, is_active
+            ) VALUES (?, ?, 'SOLD_OUT_1', 'https://example.com/1', 'RG Test',
+                      50000, 'ARS', 50000, 50000, 1, 1, 'new_unbuilt', 1,
+                      '2026-12-22T10:00:00+00:00', '2026-12-22T10:00:00+00:00', 1)
+            """,
+            (k_id, s_id),
+        )
+    ScanService(db)._deactivate_missing(k_id, s_id, [])
+    with db.connect() as conn:
+        active_cnt = conn.execute(
+            "SELECT COUNT(*) FROM listings WHERE kit_id = ? AND store_id = ? AND is_active = 1",
+            (k_id, s_id),
+        ).fetchone()[0]
+    assert active_cnt == 0
+
+
+def test_create_kit_with_initial_listings_populates_radar_immediately(tmp_path: Path):
+    from pricehunter.db.models import RawListing
+    from pricehunter.services.ai_classifier import heuristic_evaluate
+
+    with _make_client(tmp_path) as client:
+        # 1. Crear kit pasando los resultados ya descubiertos -> aparece poblado al instante sin re-escanear
+        r = client.post(
+            "/api/kits",
+            json={
+                "name": "HGAC 1/144 XXXG-01H Gundam Heavyarms",
+                "grade": "HG",
+                "scale": "1/144",
+                "mold_year": 2021,
+                "msrp_jpy": 1650,
+                "box_tier": "small",
+                "queries_jp": ["HGAC 1/144 ガンダムヘビーアームズ"],
+                "queries_en": ["HGAC 1/144 Gundam Heavyarms"],
+                "queries_ar": ["Gundam Heavyarms HG"],
+                "required_keywords": ["heavyarms", "hg"],
+                "excluded_keywords": ["mg", "1/100", "custom"],
+                "initial_listings": [
+                    {
+                        "store_slug": "gundamstore_ar",
+                        "external_id": "gsa-heavyarms",
+                        "title": "1/144 HG Gundam Heavyarms",
+                        "url": "https://www.gundamstoreargentina.com/product-page/heavyarms",
+                        "price_original": 75000,
+                        "currency": "ARS",
+                        "price_ars_base": 75000,
+                        "price_ars_landed": 75000,
+                        "seller_name": "Gundam Store Argentina",
+                        "seller_type": "official_shop",
+                        "condition": "new_unbuilt",
+                        "in_stock": True,
+                        "ai_reason": "Match exacto HGAC Heavyarms",
+                    }
+                ],
+            },
+        )
+        assert r.status_code == 201
+        data = r.json()
+        assert data["seeded_listings"] == 1
+        kit_id = data["id"]
+
+        over = client.get("/api/overview").json()
+        comp = next(c for c in over["comparisons"] if c["kit"]["id"] == kit_id)
+        assert comp["verdict"] == "solo_ar"
+        assert comp["best_ar"]["price_ars_base"] == 75000.0
+
+        hist = client.get(f"/api/kits/{kit_id}/history").json()
+        assert len(hist["listings"]) == 1
+        assert len(hist["snapshots"]) == 1
+
+    # 2. Ahorro de tokens: Mobile Suit ajeno (Zagan) se rechaza local (>=0.88), pero Epyon sin grado queda ambiguo (0.84)
+    kit_heavy = {"name": "HGAC 1/144 XXXG-01H Gundam Heavyarms", "required_keywords": ["heavyarms", "hg"], "excluded_keywords": ["mg"], "queries_jp": []}
+    zagan = RawListing(external_id="z1", title="FIGURA GUNDAM ZAGAN HG 1/144 (2794145)", url="https://x/z1", price_original=126000, currency="ARS")
+    ev_z = heuristic_evaluate(kit_heavy, zagan, "AR")
+    assert ev_z.is_match is False and ev_z.confidence >= 0.88
+
+    kit_epyon = {"name": "RG 1/144 Gundam Epyon", "required_keywords": ["epyon", "rg"], "excluded_keywords": ["mg"], "queries_jp": []}
+    epyon_ml = RawListing(external_id="e1", title="Figura Gundam Mobile Suit - Gundam Epyon (2655094) - Bandai", url="https://x/e1", price_original=210600, currency="ARS")
+    ev_e = heuristic_evaluate(kit_epyon, epyon_ml, "AR")
+    assert ev_e.is_match is False and ev_e.confidence < 0.88

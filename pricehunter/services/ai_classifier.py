@@ -1,0 +1,819 @@
+"""Clasificador genérico + optimizador de búsquedas por plataforma con Google AI Studio (ahorro máximo de tokens)."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import re
+from datetime import date
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field
+
+from pricehunter.connectors.base import detect_condition_hint, detect_jp_seller_type
+from pricehunter.db.database import Database, utcnow_iso
+from pricehunter.db.models import ListingEvaluation, QueryPlan, RawListing
+
+logger = logging.getLogger(__name__)
+
+MODEL_FALLBACK_CHAIN = (
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+)
+
+BOOTLEG_MARKERS = (
+    "daban",
+    "jms",
+    "gaogao",
+    "gao gao",
+    "super nova",
+    "supernova",
+    "mjh",
+    "dragon momoko",
+    "ko ",
+    "bootleg",
+    "réplica",
+    "replica",
+    "alternativo",
+    "no original",
+    "sin marca",
+    "china ver",
+)
+
+ACCESSORY_MARKERS = (
+    "decal",
+    "calcomanía",
+    "水転写",
+    "metal parts",
+    "metal frame",
+    "エッチング",
+    "led unit",
+    "action base",
+    "base de acción",
+    "manual solamente",
+    "solo caja",
+    "箱のみ",
+    "説明書のみ",
+    "display case",
+    "vitrina",
+)
+
+BUILT_OR_JUNK_MARKERS = (
+    "ジャンク",
+    "junk",
+    "組立済",
+    "組み立て済",
+    "完成品",
+    "塗装済",
+    "パーツのみ",
+    "部品取り",
+    "armado",
+    "ensamblado",
+    "incompleto",
+    "para repuestos",
+    "sin piezas",
+)
+
+GENERIC_GRADE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "rg": ("rg", "リアルグレード", "real grade"),
+    "hg": ("hg", "hguc", "hgce", "hgac", "hgbf", "hgtwfm", "ハイグレード", "high grade"),
+    "mg": ("mg", "mgex", "mgsd", "マスターグレード", "master grade"),
+    "pg": ("pg", "パーフェクトグレード", "perfect grade"),
+    "fm": ("fm", "full mechanics", "フルメカニクス"),
+    "sd": ("sd", "bb戦士", "sdcs", "mgsd"),
+    "eg": ("eg", "entry grade", "エントリーグレード"),
+}
+
+# Marcadores de serie/edición/línea distinta: si están en el título pero NO en el nombre del kit buscado, son otro producto
+DISTINCT_VARIANT_MARKERS: tuple[str, ...] = (
+    "gq",
+    "gquuuuuux",
+    "the origin",
+    "beyond global",
+    "revival",
+    "ver ka",
+    "ver.ka",
+    "ver 2 0",
+    "ver.2.0",
+    "2.0",
+    "3.0",
+    "rebuild",
+    "lupus",
+    "rex",
+    "mgsd",
+    "mgex",
+    "sd ex",
+    "ex-standard",
+    "ex standard",
+    "sdw",
+    "first grade",
+    "entry grade",
+    "eco pla",
+    "ecopla",
+    "titanium",
+    "special coating",
+    "clear color",
+    "mechanical core",
+    "fukuoka",
+    "04ff",
+    "side-f",
+    "gundam universe",
+    "robot spirits",
+    "robot魂",
+    "chogokin",
+    "超合金",
+    "g frame",
+    "converge",
+)
+
+
+class CompactVerdict(BaseModel):
+    i: int = Field(description="Índice del listado.")
+    m: bool = Field(description="True si coincide exactamente con el kit (grado, escala y variante).")
+    b: bool = Field(description="True si es Bandai original (no bootleg).")
+    c: str = Field(description="Condición: new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown.")
+    s: str = Field(description="Vendedor: official_shop|retail_store|private_reseller|unknown.")
+    r: str = Field(description="Motivo corto (<=60 chars).")
+    img: bool = Field(default=False, description="True solo si el título omite grado/escala pero coincide el Mobile Suit y conviene mirar la foto de la caja.")
+
+
+class CompactBatchResponse(BaseModel):
+    v: list[CompactVerdict]
+
+
+class BoxVisionVerdict(BaseModel):
+    m: bool = Field(description="True si la caja/foto confirma el kit exacto (grado, escala y variante).")
+    b: bool = Field(description="True si el logo de la caja es Bandai / Bandai Namco original.")
+    c: str = Field(description="Condición: new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown.")
+    r: str = Field(description="Qué dice la caja (ej: 'Caja RG 1/144 Gundam Epyon Bandai', <=70 chars).")
+
+
+def compute_listing_hash(kit_id: int, store_slug: str, listing: RawListing) -> str:
+    raw = f"{kit_id}|{store_slug}|{listing.external_id}|{listing.title.strip().lower()}|{listing.seller_name.strip().lower()}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_tokens(text: str) -> str:
+    return re.sub(r"[\s\-_/・.:()（）\[\]【】]+", " ", (text or "").lower()).strip()
+
+
+def _extract_kit_terms(kit: dict[str, Any]) -> list[tuple[str, ...]]:
+    required = (
+        json.loads(kit.get("required_keywords") or "[]")
+        if isinstance(kit.get("required_keywords"), str)
+        else (kit.get("required_keywords") or [])
+    )
+    queries_jp = (
+        json.loads(kit.get("queries_jp") or "[]")
+        if isinstance(kit.get("queries_jp"), str)
+        else (kit.get("queries_jp") or [])
+    )
+    jp_joined = " ".join(str(q).lower() for q in queries_jp)
+    jp_tokens = [t for t in _normalize_tokens(jp_joined).split() if any(ord(ch) > 127 for ch in t)]
+
+    groups: list[tuple[str, ...]] = []
+    if required:
+        for req in required:
+            r_low = str(req).strip().lower()
+            if not r_low:
+                continue
+            if r_low in GENERIC_GRADE_SYNONYMS:
+                groups.append(GENERIC_GRADE_SYNONYMS[r_low])
+            else:
+                groups.append((r_low, *jp_tokens) if jp_tokens else (r_low,))
+        return groups
+
+    stop = {"1", "144", "100", "60", "ver", "version", "estándar", "estandar", "gundam", "bandai", "kit", "model"}
+    name_tokens = [t for t in _normalize_tokens(str(kit.get("name") or "")).split() if len(t) >= 2 and t not in stop]
+    for tok in name_tokens[:3]:
+        if tok in GENERIC_GRADE_SYNONYMS:
+            groups.append(GENERIC_GRADE_SYNONYMS[tok])
+        else:
+            groups.append((tok, *jp_tokens) if jp_tokens else (tok,))
+    return groups
+
+
+def heuristic_query_plan(name: str) -> QueryPlan:
+    """Plan de búsqueda local sin gastar tokens si no hay IA o está temporalmente caída."""
+    clean = " ".join((name or "").strip().split())
+    low = clean.lower()
+    grade = "OTHER"
+    scale = "1/144"
+    box_tier = "medium"
+    excluded = ["decal", "水転写", "metal parts", "エッチング"]
+
+    if re.search(r"\bpg\b|perfect grade", low):
+        grade, scale, box_tier = "PG", "1/60", "xl"
+        excluded += ["hg", "rg", "mg"]
+    elif re.search(r"\bmg\b|master grade|mgex", low):
+        grade, scale, box_tier = "MG", "1/100", "large"
+        excluded += ["hg", "rg", "1/144"]
+    elif re.search(r"\brg\b|real grade", low):
+        grade, scale, box_tier = "RG", "1/144", "medium"
+        excluded += ["mg", "1/100"]
+    elif re.search(r"\bhg\w*\b|high grade", low):
+        grade, scale, box_tier = "HG", "1/144", "small"
+        excluded += ["mg", "1/100"]
+    elif re.search(r"\bfm\b|full mechanics", low):
+        grade, scale, box_tier = "FM", "1/100", "large"
+    elif re.search(r"\bsd\b|mgsd", low):
+        grade, scale, box_tier = "SD", "N/A", "small"
+    elif "30mm" in low or "30ms" in low:
+        grade, scale, box_tier = "30MM", "1/144", "small"
+
+    stop = {"1", "144", "100", "60", "ver", "bandai", "model", "kit", "gundam"}
+    req = [t for t in _normalize_tokens(clean).split() if len(t) >= 2 and t not in stop][:3]
+    short_ar = re.sub(r"\b1/\d+\b", "", clean).strip()
+    short_ar = " ".join(short_ar.split())
+
+    # Formatear nombre oficial aproximado con grado + escala + Title Case
+    rest = re.sub(r"^(?:hg\w*|rg|mg\w*|pg|fm|sd\w*|30mm|30ms)\s*(?:1/\d+\s*)?", "", clean, flags=re.I).strip()
+    rest_title = " ".join(w.upper() if len(w) <= 3 and w.isalpha() and w.lower() in ("ew", "uc", "ff", "rx", "ms") else w.capitalize() for w in rest.split())
+    prefix = f"{grade} {scale}" if grade != "OTHER" and scale != "N/A" else (grade if grade != "OTHER" else "")
+    official = f"{prefix} {rest_title}".strip() if rest_title else clean
+
+    return QueryPlan(
+        official_name=official,
+        mold_year=None,
+        query_jp=official,
+        query_en=official,
+        query_ar=short_ar or official,
+        grade=grade,  # type: ignore[arg-type]
+        scale=scale,
+        box_tier=box_tier,  # type: ignore[arg-type]
+        required_keywords=req,
+        excluded_keywords=excluded,
+    )
+
+
+def heuristic_evaluate(kit: dict[str, Any], listing: RawListing, store_region: str) -> ListingEvaluation:
+    """Clasificación determinística rápida (genérica para cualquier kit, 0 tokens)."""
+    title_low = listing.title.lower()
+    title_norm = _normalize_tokens(listing.title)
+    seller_low = listing.seller_name.lower()
+
+    is_authentic = not any(m in title_low or m in seller_low for m in BOOTLEG_MARKERS)
+
+    condition = listing.condition_hint
+    if any(m in title_low for m in ACCESSORY_MARKERS):
+        condition = "accessory_only"
+    elif any(m in title_low for m in BUILT_OR_JUNK_MARKERS):
+        condition = "junk_parts" if any(w in title_low for w in ("ジャンク", "junk", "repuesto", "パーツ", "incompleto")) else "built"
+    elif condition == "unknown":
+        condition = detect_condition_hint(listing.title)
+        if condition == "unknown" and listing.seller_type == "official_shop":
+            condition = "new_unbuilt"
+
+    seller_type = listing.seller_type
+    if seller_type == "unknown" and store_region == "JP":
+        seller_type = detect_jp_seller_type(f"{listing.seller_name} {listing.title}")
+
+    excluded = (
+        json.loads(kit.get("excluded_keywords") or "[]")
+        if isinstance(kit.get("excluded_keywords"), str)
+        else (kit.get("excluded_keywords") or [])
+    )
+    for ex in excluded:
+        ex_low = str(ex).strip().lower()
+        if ex_low and (ex_low in title_low or ex_low in title_norm):
+            return ListingEvaluation(
+                is_match=False,
+                is_authentic_bandai=is_authentic,
+                condition=condition,
+                seller_type=seller_type,
+                confidence=0.92,
+                reason=f"Excluido: '{ex}'",
+            )
+
+    # 4b. Detector genérico de serie/edición distinta (ej. 'GQ' de GQuuuuuuX vs HGUC Revive, 'The Origin', 'MGSD', 'Ver.Ka', etc.)
+    kit_name_norm = f" {_normalize_tokens(str(kit.get('name') or ''))} "
+    title_padded = f" {title_norm} "
+    for marker in DISTINCT_VARIANT_MARKERS:
+        m_norm = _normalize_tokens(marker)
+        if not m_norm:
+            continue
+        in_title = f" {m_norm} " in title_padded
+        in_kit = f" {m_norm} " in kit_name_norm
+        if in_title and not in_kit:
+            return ListingEvaluation(
+                is_match=False,
+                is_authentic_bandai=is_authentic,
+                condition=condition,
+                seller_type=seller_type,
+                confidence=0.93,
+                reason=f"Variante/edición distinta detectada: '{marker}'",
+            )
+
+    term_groups = _extract_kit_terms(kit)
+    missing: list[str] = []
+    missing_only_grade = True
+    for group in term_groups:
+        if not any(term in title_low or term in title_norm for term in group):
+            missing.append(group[0])
+            if group[0] not in GENERIC_GRADE_SYNONYMS:
+                missing_only_grade = False
+
+    if missing:
+        # Si solo falta el grado (ej. título de catálogo ML sin 'RG'/'HG' pero con el Mobile Suit),
+        # dejar confianza 0.84 para que Gemini + Visión de caja lo desempaten.
+        # Si falta el nombre del Mobile Suit mismo (ej. Guntank/Zagan al buscar Heavyarms), rechazar en 0 tokens.
+        return ListingEvaluation(
+            is_match=False,
+            is_authentic_bandai=is_authentic,
+            condition=condition,
+            seller_type=seller_type,
+            confidence=0.84 if missing_only_grade else 0.90,
+            reason=f"Faltan términos: {', '.join(missing)}",
+        )
+
+    if condition in ("built", "junk_parts", "accessory_only"):
+        return ListingEvaluation(
+            is_match=False,
+            is_authentic_bandai=is_authentic,
+            condition=condition,
+            seller_type=seller_type,
+            confidence=0.92,
+            reason=f"Condición no válida: {condition}",
+        )
+
+    if not is_authentic:
+        return ListingEvaluation(
+            is_match=False,
+            is_authentic_bandai=False,
+            condition=condition,
+            seller_type=seller_type,
+            confidence=0.92,
+            reason="Posible bootleg/alternativo",
+        )
+
+    return ListingEvaluation(
+        is_match=True,
+        is_authentic_bandai=True,
+        condition=condition if condition != "unknown" else "new_unbuilt",
+        seller_type=seller_type,
+        confidence=0.86 if seller_type == "official_shop" else 0.75,
+        reason="Coincidencia válida (reglas locales)",
+    )
+
+
+class AIClassifier:
+    """Motor Gemini con caché persistente, generación de queries por plataforma y lotes compactos multi-tienda."""
+
+    def __init__(self, db: Database, env_api_key: str = "") -> None:
+        self.db = db
+        self.env_api_key = env_api_key
+        self.calls_made_in_run = 0
+        self.tokens_used_in_run = 0
+        self.circuit_open = False
+        self.active_model_used = ""
+        self.last_status_note = ""
+
+    def _get_ai_config(self) -> dict[str, Any]:
+        cfg = self.db.get_setting("ai")
+        if not cfg.get("api_key") and self.env_api_key:
+            cfg["api_key"] = self.env_api_key
+        return cfg
+
+    def _build_client(self, api_key: str, timeout_ms: int = 15_000):
+        from google import genai
+
+        try:
+            return genai.Client(
+                api_key=api_key,
+                http_options={"timeout": timeout_ms, "retry_options": {"attempts": 1}},
+            )
+        except TypeError:
+            return genai.Client(api_key=api_key, http_options={"timeout": timeout_ms})
+
+    def _can_call_ai(self, cfg: dict[str, Any]) -> bool:
+        if self.circuit_open or not cfg.get("enabled") or not cfg.get("api_key"):
+            return False
+        today = date.today().isoformat()
+        calls_today = int(cfg.get("calls_today") or 0) if cfg.get("calls_today_date") == today else 0
+        limit = int(cfg.get("daily_call_limit") or 200)
+        return calls_today < limit
+
+    def _record_usage(self, interaction: Any) -> None:
+        usage = getattr(interaction, "usage", None)
+        tok = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+        cfg = self.db.get_setting("ai")
+        today = date.today().isoformat()
+        same_day = cfg.get("calls_today_date") == today
+        calls_today = int(cfg.get("calls_today") or 0) if same_day else 0
+        tokens_today = int(cfg.get("tokens_today") or 0) if same_day else 0
+        self.db.set_setting(
+            "ai",
+            {
+                "calls_today": calls_today + 1,
+                "tokens_today": tokens_today + tok,
+                "calls_today_date": today,
+            },
+        )
+        self.calls_made_in_run += 1
+        self.tokens_used_in_run += tok
+
+    def _invoke_with_fallback(
+        self,
+        input_payload: str | list[dict[str, Any]],
+        schema: dict[str, Any],
+        cfg: dict[str, Any],
+    ) -> tuple[str | None, str]:
+        timeout_ms = 30_000 if isinstance(input_payload, list) else 15_000
+        try:
+            client = self._build_client(cfg["api_key"], timeout_ms=timeout_ms)
+        except ImportError:
+            return None, "heuristic"
+
+        primary = str(cfg.get("model") or "gemini-4-hydrogen")
+        models = [primary] + [m for m in MODEL_FALLBACK_CHAIN if m != primary]
+        last_err = ""
+
+        for model_name in models:
+            try:
+                interaction = client.interactions.create(
+                    model=model_name,
+                    input=input_payload,
+                    store=False,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": schema,
+                    },
+                )
+                self._record_usage(interaction)
+                self.active_model_used = model_name
+                self.last_status_note = f"OK ({model_name})"
+                return interaction.output_text, model_name
+            except Exception as exc:
+                last_err = str(exc)
+                logger.warning("Gemini (%s) falló (%s); intentando fallback...", model_name, last_err[:110])
+                if any(code in last_err for code in ("401", "403", "API_KEY_INVALID")):
+                    break
+
+        self.circuit_open = True
+        self.last_status_note = f"Fallback local ({last_err[:80]})"
+        return None, "heuristic_fallback"
+
+    # --- 1. Optimizador de textos de búsqueda por plataforma (cacheado permanentemente) ---
+    async def optimize_search_queries_async(self, kit_name: str) -> tuple[QueryPlan, str]:
+        return await asyncio.to_thread(self.optimize_search_queries, kit_name)
+
+    def optimize_search_queries(self, kit_name: str) -> tuple[QueryPlan, str]:
+        """Genera el mejor texto de búsqueda para JP, EN y AR usando 1 sola llamada cacheada en SQLite."""
+        key = " ".join((kit_name or "").strip().lower().split())
+        if not key:
+            return heuristic_query_plan(kit_name), "heuristic"
+
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT result_json, model_used FROM ai_query_cache WHERE query_key = ?", (key,)).fetchone()
+        if row:
+            try:
+                cached_plan = QueryPlan.model_validate_json(row["result_json"])
+                if cached_plan.official_name and cached_plan.selection_reason:
+                    return cached_plan, f"cache:{row['model_used']}"
+            except Exception:
+                pass
+
+        cfg = self._get_ai_config()
+        if not self._can_call_ai(cfg):
+            return heuristic_query_plan(kit_name), "heuristic"
+
+        prompt = (
+            f"Consulta del usuario sobre model kit Bandai: '{kit_name.strip()}'.\n"
+            "REGLA DE SELECCIÓN DE MOLDE:\n"
+            "- Si el usuario NO especifica un año ni una edición vieja concreta, elegí SIEMPRE el molde Bandai más reciente y mejor valorado por la comunidad Gunpla para ese Mobile Suit "
+            "(ej: si pide 'RX-78-2' sin grado -> 'RG 1/144 RX-78-2 Gundam Ver. 2.0' 2024; si pide 'HG RX-78-2' -> 'HGUC 1/144 RX-78-2 Gundam Revive' 2015; si pide 'Zeta Gundam' -> 'MG 1/100 Zeta Gundam Ver.Ka' 2023; si pide 'Aerial' -> 'HG 1/144 Gundam Aerial' 2022 o 'FM 1/100 Gundam Aerial' 2023; evitar moldes antiguos/frágiles y evitar variantes Clear/Titanium/P-Bandai salvo que el usuario las pida).\n"
+            "- Si el usuario SÍ especifica un grado (HG/RG/MG/PG/FM) o un año concreto, respetalo estrictamente eligiendo el mejor/más nuevo molde dentro de ese grado o año.\n\n"
+            "Devolvé el JSON oficial Bandai:\n"
+            "- official_name: nombre oficial completo Bandai Hobby con grado, escala y versión exacta.\n"
+            "- mold_year: año de lanzamiento del molde elegido (entero).\n"
+            "- selection_reason: frase corta en español explicando por qué es el molde recomendado/más nuevo (<=90 chars).\n"
+            "- query_jp: búsqueda corta en japonés oficial Bandai (katakana) para Suruga-ya/Mercari/JDirect.\n"
+            "- query_en: búsqueda corta en inglés para HLJ/Amazon JP/Mandarake.\n"
+            "- query_ar: SOLO 2 o 3 palabras núcleo del Mobile Suit SIN escala ('1/144', '1/100'), SIN 'Ver.' y SIN prefijo de grado si limita la búsqueda (ej: 'RX-78-2', 'Wing Gundam Zero', 'Gundam Epyon', 'Gundam Aerial'), porque Tiendanube/WooCommerce/Wix fallan si una sola palabra difiere.\n"
+            "- grade, scale, box_tier (small/medium/large/xl), required_keywords (2-3), excluded_keywords (otras escalas/grados, moldes viejos si aplica, decals, metal parts, variantes especiales)."
+        )
+        text, model_used = self._invoke_with_fallback(prompt, QueryPlan.model_json_schema(), cfg)
+        if text:
+            try:
+                plan = QueryPlan.model_validate_json(text)
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ai_query_cache (query_key, result_json, model_used, created_at) VALUES (?, ?, ?, ?)",
+                        (key, plan.model_dump_json(), model_used, utcnow_iso()),
+                    )
+                return plan, model_used
+            except Exception as exc:
+                logger.warning("Error parseando QueryPlan de Gemini: %s", exc)
+
+        return heuristic_query_plan(kit_name), "heuristic_fallback"
+
+    # --- 2. Validación de listados (1 solo lote compacto multi-tienda por kit) ---
+    def _get_cached(self, cache_hash: str) -> ListingEvaluation | None:
+        with self.db.connect() as conn:
+            row = conn.execute("SELECT * FROM ai_cache WHERE cache_hash = ?", (cache_hash,)).fetchone()
+        if not row:
+            return None
+        return ListingEvaluation(
+            is_match=bool(row["is_match"]),
+            is_authentic_bandai=bool(row["is_authentic_bandai"]),
+            condition=row["condition"],
+            seller_type=row["seller_type"],
+            confidence=float(row["confidence"]),
+            reason=row["reason"],
+        )
+
+    def _save_cache(self, cache_hash: str, kit_id: int, ev: ListingEvaluation, model_used: str) -> None:
+        if kit_id <= 0:
+            return
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO ai_cache (
+                    cache_hash, kit_id, is_match, is_authentic_bandai,
+                    condition, seller_type, confidence, reason, model_used, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cache_hash,
+                    kit_id,
+                    int(ev.is_match),
+                    int(ev.is_authentic_bandai),
+                    ev.condition,
+                    ev.seller_type,
+                    ev.confidence,
+                    ev.reason,
+                    model_used,
+                    utcnow_iso(),
+                ),
+            )
+
+    async def evaluate_kit_cross_store_async(
+        self,
+        kit: dict[str, Any],
+        store_items: list[tuple[dict[str, Any], RawListing]],
+    ) -> list[tuple[dict[str, Any], RawListing, ListingEvaluation, str]]:
+        """Evalúa TODOS los listados de TODAS las tiendas de un kit en 1 sola llamada compacta a Gemini."""
+        return await asyncio.to_thread(self.evaluate_kit_cross_store, kit, store_items)
+
+    def evaluate_kit_cross_store(
+        self,
+        kit: dict[str, Any],
+        store_items: list[tuple[dict[str, Any], RawListing]],
+    ) -> list[tuple[dict[str, Any], RawListing, ListingEvaluation, str]]:
+        if not store_items:
+            return []
+
+        cfg = self._get_ai_config()
+        only_ambiguous = bool(cfg.get("only_ambiguous_to_ai", True))
+        kit_id = int(kit.get("id") or 0)
+
+        results: dict[int, tuple[ListingEvaluation, str]] = {}
+        pending: list[tuple[int, dict[str, Any], RawListing, str, ListingEvaluation]] = []
+
+        for idx, (store, listing) in enumerate(store_items):
+            h = compute_listing_hash(kit_id, store["slug"], listing)
+            cached = self._get_cached(h) if kit_id > 0 else None
+            if cached is not None:
+                results[idx] = (cached, h)
+                continue
+
+            heur = heuristic_evaluate(kit, listing, store["region"])
+            # 1) Rechazos de alta confianza -> 0 tokens (ahorra ~85% de llamadas)
+            if not heur.is_match and heur.confidence >= 0.88:
+                self._save_cache(h, kit_id, heur, "heuristic")
+                results[idx] = (heur, h)
+                continue
+
+            # 2) Los candidatos positivos nuevos pasan 1 sola vez por Gemini (luego quedan en ai_cache para siempre)
+            pending.append((idx, store, listing, h, heur))
+
+        if pending and self._can_call_ai(cfg):
+            batch_size = max(5, int(cfg.get("batch_size") or 25))
+            for start in range(0, len(pending), batch_size):
+                chunk = pending[start : start + batch_size]
+                if not self._can_call_ai(self._get_ai_config()):
+                    for idx, _, _, h, heur in chunk:
+                        self._save_cache(h, kit_id, heur, "heuristic")
+                        results[idx] = (heur, h)
+                    continue
+                ai_map, vision_flags, used_model = self._call_gemini_compact_batch(kit, chunk, cfg)
+                for idx, store, listing, h, heur in chunk:
+                    ev = ai_map.get(idx, heur)
+                    tag = used_model if idx in ai_map else "heuristic_fallback"
+                    vision_attempted_failed = False
+                    if self._should_try_box_vision(kit, listing, ev, bool(vision_flags.get(idx))):
+                        if self._can_call_ai(self._get_ai_config()):
+                            v_ev, v_model = self._verify_with_box_image(kit, listing, ev, self._get_ai_config())
+                            if v_ev is not None:
+                                ev = v_ev
+                                tag = f"{v_model}:vision"
+                            else:
+                                vision_attempted_failed = True
+                    if tag != "heuristic_fallback" and not vision_attempted_failed:
+                        self._save_cache(h, kit_id, ev, tag)
+                    results[idx] = (ev, h)
+        else:
+            for idx, _, _, h, heur in pending:
+                self._save_cache(h, kit_id, heur, "heuristic")
+                results[idx] = (heur, h)
+
+        return [(store_items[i][0], store_items[i][1], results[i][0], results[i][1]) for i in range(len(store_items))]
+
+    # Mantener compatibilidad con tests/llamadores por tienda única
+    async def evaluate_batch_async(
+        self,
+        kit: dict[str, Any],
+        store_slug: str,
+        store_region: str,
+        listings: list[RawListing],
+    ) -> list[tuple[RawListing, ListingEvaluation, str]]:
+        return await asyncio.to_thread(self.evaluate_batch, kit, store_slug, store_region, listings)
+
+    def evaluate_batch(
+        self,
+        kit: dict[str, Any],
+        store_slug: str,
+        store_region: str,
+        listings: list[RawListing],
+    ) -> list[tuple[RawListing, ListingEvaluation, str]]:
+        fake_store = {"slug": store_slug, "region": store_region, "trust_level": "marketplace"}
+        out = self.evaluate_kit_cross_store(kit, [(fake_store, l) for l in listings])
+        return [(l, ev, h) for _, l, ev, h in out]
+
+    def _should_try_box_vision(
+        self,
+        kit: dict[str, Any],
+        listing: RawListing,
+        ev: ListingEvaluation,
+        explicit_flag: bool,
+    ) -> bool:
+        """Activa verificación multimodal de la foto de caja solo en casos ambiguos por título incompleto."""
+        img_url = str(listing.image_url or "").strip()
+        if not img_url.startswith("http"):
+            return False
+        if ev.is_match or not ev.is_authentic_bandai:
+            return False
+        if ev.condition in ("built", "junk_parts", "accessory_only"):
+            return False
+
+        title_norm = f" {_normalize_tokens(listing.title)} "
+        kit_grade = str(kit.get("grade") or "").strip().lower()
+        # Si el título contradice explícitamente el grado buscado (ej. dice MG/HG/SD cuando buscamos RG), no gastar visión
+        if kit_grade in GENERIC_GRADE_SYNONYMS:
+            for other_g, syns in GENERIC_GRADE_SYNONYMS.items():
+                if other_g == kit_grade:
+                    continue
+                if any(f" {_normalize_tokens(s)} " in title_norm for s in syns):
+                    return False
+
+        if explicit_flag:
+            return True
+
+        # Solo intentar visión si el título menciona realmente el Mobile Suit buscado (evitar mirar cajas de otros kits)
+        term_groups = _extract_kit_terms(kit)
+        title_low = listing.title.lower()
+        for group in term_groups:
+            if group[0] in GENERIC_GRADE_SYNONYMS:
+                continue
+            if not any(term in title_low or term in title_norm for term in group):
+                return False
+
+        reason_low = (ev.reason or "").lower()
+        ambiguous_reason = any(
+            kw in reason_low
+            for kw in (
+                "no especifica",
+                "no indica",
+                "sin especificar",
+                "falta grado",
+                "grado",
+                "escala",
+                "ambigu",
+                "faltan términos",
+            )
+        )
+        has_bandai_sku = bool(re.search(r"\b(?:2\d{6}|50\d{5})\b", listing.title))
+        return ambiguous_reason or has_bandai_sku
+
+    def _verify_with_box_image(
+        self,
+        kit: dict[str, Any],
+        listing: RawListing,
+        base_ev: ListingEvaluation,
+        cfg: dict[str, Any],
+    ) -> tuple[ListingEvaluation | None, str]:
+        """Descarga la miniatura de la caja y usa Gemini multimodal para confirmar grado/escala/variante."""
+        try:
+            resp = httpx.get(
+                listing.image_url,
+                timeout=8.0,
+                follow_redirects=True,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if resp.status_code != 200 or not resp.content or len(resp.content) > 4_000_000:
+                return None, ""
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if ctype not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+                if listing.image_url.lower().endswith(".png"):
+                    ctype = "image/png"
+                elif listing.image_url.lower().endswith(".webp"):
+                    ctype = "image/webp"
+                else:
+                    ctype = "image/jpeg"
+            img_b64 = base64.b64encode(resp.content).decode("ascii")
+        except Exception as exc:
+            logger.debug("No se pudo descargar miniatura para visión (%s): %s", listing.image_url, exc)
+            return None, ""
+
+        prompt = (
+            f"Mirá la foto de la caja/producto del listado '{listing.title}' y determiná si corresponde "
+            f"EXACTAMENTE al model kit Bandai '{kit['name']}' (grado={kit.get('grade')}, escala={kit.get('scale')}).\n"
+            "Leé el logo de grado en la caja (RG, HG, MG, PG, SD, EG, Gundam Universe, Robot Spirits), "
+            "el nombre del Mobile Suit, la variante y el logo Bandai / Bandai Namco.\n"
+            "Si es una figura armada (Gundam Universe / Robot Spirits / Infinity) o un grado/variante diferente, m=false."
+        )
+        payload = [
+            {"type": "image", "mime_type": ctype, "data": img_b64},
+            {"type": "text", "text": prompt},
+        ]
+        text, model_used = self._invoke_with_fallback(payload, BoxVisionVerdict.model_json_schema(), cfg)
+        if not text:
+            return None, ""
+        try:
+            parsed = BoxVisionVerdict.model_validate_json(text)
+            valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
+            cond = parsed.c if parsed.c in valid_c else base_ev.condition
+            if cond == "unknown" and parsed.m:
+                cond = "new_unbuilt"
+            return (
+                ListingEvaluation(
+                    is_match=parsed.m,
+                    is_authentic_bandai=parsed.b,
+                    condition=cond,  # type: ignore[arg-type]
+                    seller_type=base_ev.seller_type,
+                    confidence=0.97,
+                    reason=f"[Visión caja] {parsed.r}"[:140],
+                ),
+                model_used,
+            )
+        except Exception as exc:
+            logger.warning("Error parseando BoxVisionVerdict de Gemini: %s", exc)
+            return None, ""
+
+    def _call_gemini_compact_batch(
+        self,
+        kit: dict[str, Any],
+        chunk: list[tuple[int, dict[str, Any], RawListing, str, ListingEvaluation]],
+        cfg: dict[str, Any],
+    ) -> tuple[dict[int, ListingEvaluation], dict[int, bool], str]:
+        """Prompt ultra compacto (sin URLs ni texto repetido) para minimizar tokens por llamada."""
+        compact_items = [
+            {
+                "i": idx,
+                "r": store["region"],
+                "t": item.title[:95],
+                "s": (item.seller_name or "")[:32],
+                "p": f"{item.currency}{int(item.price_original)}",
+            }
+            for idx, store, item, _, _ in chunk
+        ]
+        prompt = (
+            f"Validá model kit Bandai exacto: '{kit['name']}' (excl:{kit.get('excluded_keywords', '[]')}). "
+            "Nota AR/ML: tiendas de catálogo suelen titular 'Figura Gundam ... (SKU Bandai 7 dígitos)' omitiendo RG/HG/1/144. "
+            "Si el título omite grado/escala pero coincide el Mobile Suit Bandai sin contradecir el grado, poné m=false y img=true para verificar la foto de la caja.\n"
+            "m=match exacto(grado/escala/variante), b=Bandai original(no Daban/JMS), "
+            "c=new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown (rechazar armados/junk/decals), "
+            "s=official_shop|retail_store|private_reseller|unknown, img=bool.\n"
+            f"Items:{json.dumps(compact_items, ensure_ascii=False, separators=(',', ':'))}"
+        )
+        text, model_used = self._invoke_with_fallback(prompt, CompactBatchResponse.model_json_schema(), cfg)
+        if not text:
+            return {}, {}, model_used
+
+        try:
+            parsed = CompactBatchResponse.model_validate_json(text)
+            valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
+            valid_s = {"official_shop", "retail_store", "private_reseller", "unknown"}
+            out: dict[int, ListingEvaluation] = {}
+            vision_flags: dict[int, bool] = {}
+            for item in parsed.v:
+                out[item.i] = ListingEvaluation(
+                    is_match=item.m,
+                    is_authentic_bandai=item.b,
+                    condition=item.c if item.c in valid_c else "unknown",  # type: ignore[arg-type]
+                    seller_type=item.s if item.s in valid_s else "unknown",  # type: ignore[arg-type]
+                    confidence=0.95,
+                    reason=item.r[:140],
+                )
+                vision_flags[item.i] = bool(item.img)
+            return out, vision_flags, model_used
+        except Exception as exc:
+            logger.warning("Error parseando respuesta compacta Gemini: %s", exc)
+            return {}, {}, "heuristic_fallback"

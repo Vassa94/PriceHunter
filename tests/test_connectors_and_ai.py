@@ -1,0 +1,500 @@
+"""Pruebas de conectores JP/AR, parseo de precios, anti-bot, heurística y caché de IA."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from pricehunter.connectors.ar_stores import (
+    GenericJsonLdConnector,
+    MercadoLibreARConnector,
+    ShopifyConnector,
+    TiendanubeConnector,
+    WooCommerceConnector,
+)
+from pricehunter.connectors.base import (
+    ConnectorBlockedError,
+    build_proxy_url,
+    check_not_blocked,
+    parse_ars_price,
+    parse_jpy_price,
+)
+from pricehunter.connectors.jp_stores import (
+    AmazonJPConnector,
+    JDirectShoppingConnector,
+    MandarakeConnector,
+    MercariJPConnector,
+    SurugayaJPConnector,
+)
+from pricehunter.db.database import Database
+from pricehunter.db.models import RawListing
+from pricehunter.db.seed import seed_initial_data
+from pricehunter.services.ai_classifier import AIClassifier, heuristic_evaluate
+
+
+def test_price_parsers():
+    assert parse_jpy_price("¥9,200") == 9200.0
+    assert parse_jpy_price("3,080円 (税込)") == 3080.0
+    assert parse_jpy_price("JPY 2133") == 2133.0
+    assert parse_ars_price("$ 98.855") == 98855.0
+    assert parse_ars_price("$135.000,50") == 135000.5
+    assert parse_ars_price("250000") == 250000.0
+
+
+def test_proxy_url_and_antibot():
+    assert "jpfans.com" in build_proxy_url("https://jp.mercari.com/item/m123", "JPFans")
+    assert "buyee.jp" in build_proxy_url("https://jp.mercari.com/item/m123", "Buyee")
+    with pytest.raises(ConnectorBlockedError):
+        check_not_blocked("<html>Robot Check - Enter the characters</html>", 200)
+    with pytest.raises(ConnectorBlockedError):
+        check_not_blocked("ok", 429)
+
+
+def test_jp_connectors_html_parsing():
+    # Suruga-ya JP
+    sg = SurugayaJPConnector({"slug": "surugaya_jp", "name": "Suruga-ya", "region": "JP", "currency": "JPY", "base_url": "https://www.suruga-ya.jp"})
+    sg_html = """
+    <div class="item_box">
+      <p class="title"><a href="/product/detail/603099999">RG 1/144 サザビー 未組立</a></p>
+      <div class="price_teika"><strong>￥6,600</strong></div>
+      <img src="/img/sazabi.jpg" />
+    </div>
+    """
+    sg_items = sg.parse_html(sg_html)
+    assert len(sg_items) == 1
+    assert sg_items[0].price_original == 6600.0
+    assert sg_items[0].seller_type == "official_shop"
+    assert "jpfans.com" in sg_items[0].proxy_url
+
+    # Mercari JP (__NEXT_DATA__ con Mandarake oficial + particular + filtro official_sellers_only)
+    mc_payload = {
+        "props": {
+            "items": [
+                {"id": "shops_abc1", "name": "RG 1/144 トールギス EW 未組立", "price": 3080, "shopName": "まんだらけ Mandarake", "status": "on_sale"},
+                {"id": "m9999", "name": "RG 1/144 トールギス EW", "price": 6800, "sellerName": "taro123", "status": "on_sale"},
+            ]
+        }
+    }
+    mc_html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(mc_payload)}</script>'
+    mc_all = MercariJPConnector({"slug": "mercari_jp", "name": "Mercari", "region": "JP", "currency": "JPY", "base_url": "https://jp.mercari.com", "official_sellers_only": 0})
+    items_all = mc_all.parse_html(mc_html)
+    assert len(items_all) == 2
+    assert items_all[0].seller_type == "official_shop"
+    assert items_all[1].seller_type == "private_reseller"
+
+    mc_only = MercariJPConnector({"slug": "mercari_jp", "name": "Mercari", "region": "JP", "currency": "JPY", "base_url": "https://jp.mercari.com", "official_sellers_only": 1})
+    items_only = mc_only.parse_html(mc_html)
+    assert len(items_only) == 1
+    assert items_only[0].price_original == 3080.0
+
+    # JDirectItems Shopping
+    jd = JDirectShoppingConnector({"slug": "jdirect_shopping", "name": "JDirect", "region": "JP", "currency": "JPY", "base_url": "https://shopping.yahoo.co.jp"})
+    jd_items = jd.parse_html('<li class="LoopList__item"><a href="https://store.shopping.yahoo.co.jp/shop/epyon.html">RG 1/144 ガンダムエピオン</a><span class="elPriceValue">3,460円</span></li>')
+    assert len(jd_items) == 1 and jd_items[0].price_original == 3460.0
+
+    # Amazon JP
+    az = AmazonJPConnector({"slug": "amazon_jp", "name": "Amazon JP", "region": "JP", "currency": "JPY", "base_url": "https://www.amazon.co.jp"})
+    az_items = az.parse_html('<div data-component-type="s-search-result" data-asin="B07FT613X6"><h2><a href="/dp/B07FT613X6">HGUC 1/144 Sinanju Stein Narrative</a></h2><span class="a-price"><span class="a-offscreen">¥2,133</span></span></div>')
+    assert len(az_items) == 1 and az_items[0].external_id == "B07FT613X6" and az_items[0].price_original == 2133.0
+
+    # Mandarake
+    md = MandarakeConnector({"slug": "mandarake", "name": "Mandarake", "region": "JP", "currency": "JPY", "base_url": "https://order.mandarake.co.jp"})
+    md_items = md.parse_html('<div class="block"><div class="title"><a href="/order/detailPage/item?itemCode=1">RG God Gundam</a></div><div class="price"><p>4,500 yen</p></div><div class="shop">Nakano</div></div>')
+    assert len(md_items) == 1 and md_items[0].price_original == 4500.0
+
+    # HLJ stock real vs Backorder (HLJ devuelve is_in_stock=True incluso en backorder)
+    from pricehunter.connectors.jp_stores import HLJConnector
+    assert HLJConnector.is_live_item_in_stock({
+        "is_in_stock": True,
+        "virtual_inventory": "0",
+        "availability": "Backordered",
+        "stockStatusCode": "backorder",
+        "delivery_explanation_text": "Temporarily out of stock.",
+    }) is False
+    assert HLJConnector.is_live_item_in_stock({
+        "is_in_stock": True,
+        "virtual_inventory": "5",
+        "availability": "In Stock",
+        "stockStatusCode": "instock",
+        "delivery_explanation_text": "Usually ships within 1-2 business days.",
+    }) is True
+
+
+def test_ar_connectors_parsing():
+    # Mercado Libre API JSON + Apify karamelo JSON
+    ml = MercadoLibreARConnector({"slug": "mercadolibre_ar", "name": "ML AR", "region": "AR", "currency": "ARS", "base_url": "https://www.mercadolibre.com.ar"})
+    ml_items = ml.parse_api_json({"results": [{"id": "MLA123", "title": "RG MSN-04FF Sazabi", "price": 250000, "currency_id": "ARS", "permalink": "https://articulo.mercadolibre.com.ar/MLA123", "condition": "new"}]})
+    assert len(ml_items) == 1 and ml_items[0].price_original == 250000.0
+    apify_items = ml.parse_apify_items([
+        {
+            "idPublicacion": "MLA3650354750",
+            "articuloTitulo": "RG 1/144 RX-78-2 Ver. 2.0 Bandai",
+            "nuevoPrecio": "165000",
+            "Moneda": "ARS",
+            "zProductoLink": "https://articulo.mercadolibre.com.ar/MLA-3650354750",
+            "Vendedor": "BANDAI por Joincon Tienda oficial",
+            "esTiendaOficial": True,
+            "enStock": True,
+            "esCompraInternacional": False,
+            "imgDireccion": "https://http2.mlstatic.com/img.webp",
+        },
+        {
+            "idPublicacion": "MLA999999",
+            "articuloTitulo": "RG 1/144 RX-78-2 Internacional",
+            "nuevoPrecio": "120000",
+            "Moneda": "ARS",
+            "esCompraInternacional": True,
+            "enStock": True,
+        },
+    ])
+    assert len(apify_items) == 1 and apify_items[0].price_original == 165000.0 and apify_items[0].seller_type == "official_shop" and apify_items[0].image_url.startswith("https://")
+
+    # Tiendanube HTML
+    tn = TiendanubeConnector({"slug": "toyz_ar", "name": "Toyz AR", "region": "AR", "currency": "ARS", "base_url": "https://www.toyz.com.ar"})
+    tn_items = tn.parse_html('<div class="js-item-product" data-product-id="42"><a class="item-link" href="/productos/rg-god-gundam/">RG 1/144 God Gundam</a><span class="js-price-display">$115.000</span></div>')
+    assert len(tn_items) == 1 and tn_items[0].price_original == 115000.0
+
+    # WooCommerce Store API JSON
+    wc = WooCommerceConnector({"slug": "gunpla_ar", "name": "Gunpla AR", "region": "AR", "currency": "ARS", "base_url": "https://gunpla.com.ar"})
+    wc_items = wc.parse_store_api([{"id": 7, "name": "RG 1/144 MSN-04FF Sazabi", "permalink": "https://gunpla.com.ar/producto/sazabi-ff/", "prices": {"price": "9885500", "currency_minor_unit": 2}, "is_in_stock": True}])
+    assert len(wc_items) == 1 and wc_items[0].price_original == 98855.0
+
+    # Shopify JSON
+    sh = ShopifyConnector({"slug": "shop_ar", "name": "Shop AR", "region": "AR", "currency": "ARS", "base_url": "https://shop.example.com.ar"})
+    sh_items = sh.parse_suggest_json({"resources": {"results": {"products": [{"id": 9, "title": "RG Epyon", "price": "140000.00", "url": "/products/rg-epyon", "available": True}]}}})
+    assert len(sh_items) == 1 and sh_items[0].price_original == 140000.0
+
+    # Generic JSON-LD
+    gj = GenericJsonLdConnector({"slug": "gundamstore_ar", "name": "Gundam Store AR", "region": "AR", "currency": "ARS", "base_url": "https://www.gundamstoreargentina.com"})
+    gj_html = '<script type="application/ld+json">{"@type":"Product","name":"RG 1/144 God Gundam","url":"/p/god","offers":{"price":"118000","availability":"https://schema.org/InStock"}}</script>'
+    gj_items = gj.parse_html(gj_html)
+    assert len(gj_items) == 1 and gj_items[0].price_original == 118000.0
+
+
+def test_ai_classifier_heuristics_cache_and_mock_gemini(tmp_path: Path):
+    db = Database(tmp_path / "ai.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        kit_sazabi = dict(conn.execute("SELECT * FROM kits WHERE name LIKE '%Estándar%'").fetchone())
+
+    # 1. Heurística rechaza variante Fukuoka, bootleg Daban, kit armado y decals
+    bad_listings = [
+        RawListing(external_id="1", title="RG 1/144 MSN-04FF Sazabi Fukuoka", url="https://x/1", price_original=9200, currency="JPY"),
+        RawListing(external_id="2", title="Daban RG 1/144 Sazabi Bootleg", url="https://x/2", price_original=2500, currency="JPY"),
+        RawListing(external_id="3", title="RG 1/144 サザビー 組立済 完成品", url="https://x/3", price_original=3000, currency="JPY"),
+        RawListing(external_id="4", title="RG 1/144 サザビー 水転写デカール", url="https://x/4", price_original=500, currency="JPY"),
+    ]
+    for bad in bad_listings:
+        ev = heuristic_evaluate(kit_sazabi, bad, "JP")
+        assert ev.is_match is False
+
+    good = RawListing(external_id="5", title="RG 1/144 サザビー 未組立", url="https://x/5", price_original=6600, currency="JPY", seller_name="駿河屋")
+    ev_good = heuristic_evaluate(kit_sazabi, good, "JP")
+    assert ev_good.is_match is True and ev_good.is_authentic_bandai is True
+
+    # 2. Gemini batch compacto mockeado + verificación de caché SQLite (segunda llamada no consume cuota)
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key-for-test", "model": "gemini-4-hydrogen"})
+    fake_interaction = MagicMock()
+    fake_interaction.usage = MagicMock(total_tokens=140)
+    fake_interaction.output_text = json.dumps(
+        {
+            "v": [
+                {
+                    "i": 0,
+                    "m": True,
+                    "b": True,
+                    "c": "new_unbuilt",
+                    "s": "official_shop",
+                    "r": "RG Sazabi Bandai original sin armar",
+                }
+            ]
+        }
+    )
+    fake_client = MagicMock()
+    fake_client.interactions.create.return_value = fake_interaction
+
+    classifier = AIClassifier(db)
+    with patch("google.genai.Client", return_value=fake_client):
+        res1 = classifier.evaluate_batch(kit_sazabi, "surugaya_jp", "JP", [good])
+        assert len(res1) == 1 and res1[0][1].confidence == 0.95
+        assert classifier.calls_made_in_run == 1
+        assert classifier.tokens_used_in_run == 140
+
+        # Segunda ejecución con el mismo listado: debe resolver desde ai_cache sin volver a llamar a Gemini
+        res2 = classifier.evaluate_batch(kit_sazabi, "surugaya_jp", "JP", [good])
+        assert len(res2) == 1 and res2[0][1].confidence == 0.95
+        assert fake_client.interactions.create.call_count == 1
+
+
+def test_query_optimizer_cache_and_cross_store_token_savings(tmp_path: Path):
+    db = Database(tmp_path / "opt.db")
+    seed_initial_data(db)
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key", "model": "gemini-4-hydrogen", "only_ambiguous_to_ai": True})
+
+    fake_plan_resp = MagicMock()
+    fake_plan_resp.usage = MagicMock(total_tokens=110)
+    fake_plan_resp.output_text = json.dumps(
+        {
+            "official_name": "RG 1/144 Hi-Nu Gundam",
+            "mold_year": 2021,
+            "selection_reason": "Molde RG moderno más recomendado por la comunidad",
+            "query_jp": "RG 1/144 Hi-νガンダム",
+            "query_en": "RG 1/144 Hi-Nu Gundam",
+            "query_ar": "RG Hi-Nu Gundam",
+            "grade": "RG",
+            "scale": "1/144",
+            "box_tier": "large",
+            "required_keywords": ["hi-nu", "rg"],
+            "excluded_keywords": ["mg", "decal", "hyper mega"],
+        }
+    )
+    fake_client = MagicMock()
+    fake_client.interactions.create.return_value = fake_plan_resp
+
+    clf = AIClassifier(db)
+    with patch("google.genai.Client", return_value=fake_client):
+        p1, src1 = clf.optimize_search_queries("RG Hi-Nu Gundam")
+        p2, src2 = clf.optimize_search_queries("  rg hi-nu gundam ")
+    assert p1.query_jp == "RG 1/144 Hi-νガンダム"
+    assert p1.query_ar == "RG Hi-Nu Gundam"
+    assert src2.startswith("cache:")
+    assert fake_client.interactions.create.call_count == 1
+
+    # Verificar ahorro de tokens: rechazos obvios y variantes distintas (ej. Zaku GQ vs HGUC Revive) -> 0 llamadas a IA
+    kit_zaku = {"id": 2, "name": "HGUC 1/144 MS-06S Zaku II (Revive)", "required_keywords": ["hg", "zaku"], "excluded_keywords": ["mg"], "queries_jp": []}
+    trusted_store = {"slug": "toyz_ar", "region": "AR", "trust_level": "specialized"}
+    zaku_gq = RawListing(external_id="gq1", title="Char's Zaku II MS-06S GQ HG 1/144 Bandai Gunpla Model Kit", url="https://toyz.com.ar/gq1", price_original=110000, currency="ARS", seller_type="official_shop")
+    fake_client2 = MagicMock()
+    with patch("google.genai.Client", return_value=fake_client2):
+        out = clf.evaluate_kit_cross_store(kit_zaku, [(trusted_store, zaku_gq)])
+    assert out[0][2].is_match is False
+    assert "gq" in out[0][2].reason.lower()
+    assert fake_client2.interactions.create.call_count == 0
+
+
+def test_bandai_msrp_html_parser_and_ai_503_circuit_breaker(tmp_path: Path):
+    from pricehunter.services.bandai_msrp import parse_bandai_item_html
+
+    html = "<html><title>RG 1/144 Hi-νガンダム｜バンダイ ホビーサイト</title><body><h1>RG 1/144 Hi-νガンダム</h1><p>4,950円(税10%込) 2021年09月発売</p></body></html>"
+    parsed = parse_bandai_item_html(html, url="https://bandai-hobby.net/item/01_3581/")
+    assert parsed is not None
+    assert parsed["msrp_jpy"] == 4950
+    assert parsed["mold_year"] == 2021
+
+    # Verificar que si todos los modelos devuelven 503, se abre el circuit breaker sin colgar
+    db = Database(tmp_path / "ai_503.db")
+    seed_initial_data(db)
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key", "model": "gemini-4-hydrogen"})
+    with db.connect() as conn:
+        kit = dict(conn.execute("SELECT * FROM kits LIMIT 1").fetchone())
+
+    failing_client = MagicMock()
+    failing_client.interactions.create.side_effect = RuntimeError("503 Service Unavailable")
+    clf = AIClassifier(db)
+    item = RawListing(external_id="99", title="RG 1/144 MSN-04FF Sazabi", url="https://x/99", price_original=8580, currency="JPY")
+    with patch("google.genai.Client", return_value=failing_client):
+        out = clf.evaluate_batch(kit, "hlj", "JP", [item])
+    assert len(out) == 1
+    assert clf.circuit_open is True
+
+
+async def test_mercadolibre_serpapi_parser_and_catalog_sweep_cache(tmp_path: Path):
+    import httpx
+    from pricehunter.services.scanner import ScanService
+
+    ml = MercadoLibreARConnector(
+        {
+            "slug": "mercadolibre_ar",
+            "name": "Mercado Libre AR",
+            "region": "AR",
+            "currency": "ARS",
+            "base_url": "https://www.mercadolibre.com.ar",
+            "config_json": json.dumps(
+                {
+                    "provider": "serpapi",
+                    "serpapi_key": "fake-serp-key",
+                    "sweep_mode": True,
+                    "sweep_queries": ["bandai gunpla", "gundam model kit"],
+                    "sweep_interval_hours": 12,
+                }
+            ),
+        }
+    )
+    assert ml.get_provider() == "serpapi"
+    assert ml.is_sweep_enabled() is True
+
+    serp_payload = {
+        "organic_results": [
+            {
+                "position": 1,
+                "product_id": "MLA111222",
+                "title": "Model Kit Bandai RG 1/144 God Gundam Gunpla Original",
+                "link": "https://articulo.mercadolibre.com.ar/MLA-111222-rg-god-gundam",
+                "thumbnail": "https://http2.mlstatic.com/god.webp",
+                "price": {"current": 138500, "currency": "$"},
+                "seller": {"name": "Tienda Oficial Hobby", "official": True},
+                "shipping": {"free": True, "text": "Envío gratis"},
+            },
+            {
+                "position": 2,
+                "product_id": "MLA222333",
+                "title": "MG 1/100 God Gundam Bandai",
+                "link": "https://articulo.mercadolibre.com.ar/MLA-222333-mg-god-gundam",
+                "price": {"current": 195000, "currency": "$"},
+                "seller": {"name": "Particular"},
+            },
+            {
+                "position": 3,
+                "product_id": "MLA333444",
+                "title": "RG 1/144 Tallgeese EW Bandai Compra Internacional",
+                "link": "https://articulo.mercadolibre.com.ar/MLA-333444-tallgeese",
+                "price": {"current": 95000, "currency": "$"},
+                "shipping": {"text": "Envío internacional"},
+            },
+            {
+                "position": 4,
+                "product_id": "MLA444555",
+                "title": "Bandai HGCE 1/144 Immortal Justice Gundam Nuevo",
+                "link": "https://articulo.mercadolibre.com.ar/MLA-444555-immortal",
+                "price": {"current": 89000, "currency": "$"},
+                "seller": {"name": "Vendedor AR"},
+            },
+        ]
+    }
+    parsed = ml.parse_serpapi_items(serp_payload)
+    # Excluye Compra Internacional -> quedan 3 items
+    assert len(parsed) == 3
+    assert parsed[0].price_original == 138500.0
+    assert parsed[0].seller_type == "official_shop"
+    assert parsed[0].image_url == "https://http2.mlstatic.com/god.webp"
+
+    # Cruce local contra kits específicos (0 llamadas extra) y exclusión de grado MG al buscar RG
+    kit_god = {"name": "RG 1/144 God Gundam", "grade": "RG", "required_keywords": ["god", "rg"]}
+    hits_god = MercadoLibreARConnector.match_catalog_for_kit(parsed, kit_god, query_ar="God Gundam")
+    assert len(hits_god) == 1
+    assert hits_god[0].external_id == "MLA111222"
+
+    kit_ij = {"name": "HGCE 1/144 Immortal Justice Gundam", "grade": "HG", "required_keywords": ["immortal", "justice"]}
+    hits_ij = MercadoLibreARConnector.match_catalog_for_kit(parsed, kit_ij, query_ar="Immortal Justice")
+    assert len(hits_ij) == 1
+    assert hits_ij[0].external_id == "MLA444555"
+
+    # Verificar caché SQLite en ScanService: 1ra pasada hace el barrido, 2da pasada reutiliza caché (0 llamadas HTTP)
+    db = Database(tmp_path / "ml_sweep.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE stores SET enabled = 1, config_json = ? WHERE slug = 'mercadolibre_ar'",
+            (
+                json.dumps(
+                    {
+                        "provider": "serpapi",
+                        "serpapi_key": "fake-serp-key",
+                        "sweep_mode": True,
+                        "sweep_queries": ["bandai gunpla", "gundam model kit"],
+                        "sweep_interval_hours": 12,
+                    }
+                ),
+            ),
+        )
+        ml_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'mercadolibre_ar'").fetchone())
+
+    scanner = ScanService(db)
+    call_counter = {"n": 0}
+
+    async def _fake_sweep(self, client, sweep_queries=None, max_per_query=48):
+        call_counter["n"] += 1
+        return parsed
+
+    with patch.object(MercadoLibreARConnector, "sweep_catalog", new=_fake_sweep):
+        async with httpx.AsyncClient() as client:
+            cat1, err1, from_cache1 = await scanner.get_or_refresh_ml_sweep(client, ml_store, "JPFans")
+            cat2, err2, from_cache2 = await scanner.get_or_refresh_ml_sweep(client, ml_store, "JPFans")
+
+    assert err1 is None and err2 is None
+    assert len(cat1) == 3 and len(cat2) == 3
+    assert from_cache1 is False
+    assert from_cache2 is True
+    assert call_counter["n"] == 1
+
+
+def test_ai_classifier_multimodal_box_vision_tiebreaker(tmp_path: Path):
+    """Cuando un título AR/ML omite RG/HG/escala (ej. 'Figura Gundam ... (2655094)'), Gemini Vision valida la caja."""
+    db = Database(tmp_path / "vision.db")
+    seed_initial_data(db)
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key", "model": "gemini-4-hydrogen"})
+    with db.connect() as conn:
+        kit_epyon = dict(conn.execute("SELECT * FROM kits WHERE name LIKE '%Epyon%'").fetchone())
+
+    ambiguous_ml = RawListing(
+        external_id="MLA1956558894",
+        title="Figura Gundam Mobile Suit - Gundam Epyon (2655094) - Bandai",
+        url="https://www.mercadolibre.com.ar/figura-gundam-mobile-suit-gundam-epyon-2655094-bandai/p/MLA36924400",
+        price_original=210600,
+        currency="ARS",
+        seller_name="CROSSOVER COMICS",
+        image_url="https://http2.mlstatic.com/D_NQ_NP_epyon_box.jpg",
+    )
+
+    text_resp = MagicMock()
+    text_resp.usage = MagicMock(total_tokens=95)
+    text_resp.output_text = json.dumps(
+        {
+            "v": [
+                {
+                    "i": 0,
+                    "m": False,
+                    "b": True,
+                    "c": "new_unbuilt",
+                    "s": "retail_store",
+                    "r": "No especifica grado RG ni escala 1/144",
+                    "img": True,
+                }
+            ]
+        }
+    )
+    vision_resp = MagicMock()
+    vision_resp.usage = MagicMock(total_tokens=210)
+    vision_resp.output_text = json.dumps(
+        {
+            "m": True,
+            "b": True,
+            "c": "new_unbuilt",
+            "r": "Caja RG 1/144 Gundam Epyon Bandai Namco original",
+        }
+    )
+
+    fake_client = MagicMock()
+    fake_client.interactions.create.side_effect = [text_resp, vision_resp]
+
+    fake_img_resp = MagicMock()
+    fake_img_resp.status_code = 200
+    fake_img_resp.content = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+    fake_img_resp.headers = {"content-type": "image/jpeg"}
+
+    clf = AIClassifier(db)
+    with patch("google.genai.Client", return_value=fake_client), patch(
+        "pricehunter.services.ai_classifier.httpx.get", return_value=fake_img_resp
+    ) as mock_img_get:
+        out = clf.evaluate_batch(kit_epyon, "mercadolibre_ar", "AR", [ambiguous_ml])
+        assert len(out) == 1
+        ev = out[0][1]
+        assert ev.is_match is True
+        assert ev.is_authentic_bandai is True
+        assert "[Visión caja]" in ev.reason
+        assert mock_img_get.call_count == 1
+        assert fake_client.interactions.create.call_count == 2
+        # Confirmar que la 2da llamada envió input multimodal con bloque image + text
+        second_input = fake_client.interactions.create.call_args_list[1].kwargs["input"]
+        assert isinstance(second_input, list)
+        assert second_input[0]["type"] == "image"
+        assert second_input[0]["mime_type"] == "image/jpeg"
+        assert second_input[1]["type"] == "text"
+
+        # Segunda ejecución debe salir directo de ai_cache (0 llamadas extra)
+        out2 = clf.evaluate_batch(kit_epyon, "mercadolibre_ar", "AR", [ambiguous_ml])
+        assert out2[0][1].is_match is True
+        assert fake_client.interactions.create.call_count == 2

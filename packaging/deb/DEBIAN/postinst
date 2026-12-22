@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! id -u pricehunter >/dev/null 2>&1; then
+        useradd --system --home-dir /var/lib/pricehunter --shell /usr/sbin/nologin --create-home pricehunter
+    fi
+
+    mkdir -p /var/lib/pricehunter
+    chown -R pricehunter:pricehunter /var/lib/pricehunter
+    chmod 750 /var/lib/pricehunter
+
+    # Inicializar BD si no existe todavía
+    su -s /bin/sh pricehunter -c "PRICEHUNTER_DATA_DIR=/var/lib/pricehunter /opt/pricehunter/venv/bin/pricehunter init-db" >/dev/null 2>&1 || true
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable pricehunter.service >/dev/null 2>&1 || true
+        systemctl restart pricehunter.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

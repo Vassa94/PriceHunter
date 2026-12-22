@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0b1324"/>
+  <rect x="2" y="2" width="60" height="60" rx="12" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="2"/>
+  <!-- Gundam V-Fin -->
+  <path d="M32 30L10 15L14 23L32 34L50 23L54 15L32 30Z" fill="#38bdf8"/>
+  <!-- Crest gem -->
+  <polygon points="32,12 36,24 32,29 28,24" fill="#ef4444"/>
+  <!-- Helmet & Faceplate -->
+  <path d="M18 28L20 46L32 53L44 46L46 28" stroke="#e6edf7" stroke-width="2.6" stroke-linejoin="round"/>
+  <!-- Twin Eyes -->
+  <path d="M22 35L29 37L27 40L21 38Z" fill="#facc15"/>
+  <path d="M42 35L35 37L37 40L43 38Z" fill="#facc15"/>
+  <!-- Chin guard -->
+  <polygon points="29,47 35,47 33,52 31,52" fill="#ef4444"/>
+</svg>

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+if [ "$1" = "purge" ]; then
+    rm -rf /var/lib/pricehunter
+    if id -u pricehunter >/dev/null 2>&1; then
+        userdel pricehunter >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

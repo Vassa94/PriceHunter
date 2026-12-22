@@ -1,0 +1,12 @@
+Package: pricehunter
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: PriceHunter <pricehunter@local>
+Depends: python3 (>= 3.11), libc6, libxml2, libxslt1.1, systemd
+Description: Monitor y arbitraje de precios de model kits (Gunpla) JP <-> AR
+ Servicio systemd con plataforma web integrada para relevar tiendas
+ japonesas y argentinas de model kits, calcular costo puesto en Argentina,
+ filtrar listados con Google AI Studio (Gemini) y enviar alertas por
+ Discord, Telegram, ntfy, Webhook o Email.

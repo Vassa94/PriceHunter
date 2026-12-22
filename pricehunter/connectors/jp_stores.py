@@ -1,0 +1,537 @@
+"""Conectores para tiendas japonesas: Suruga-ya JP/EN, Mercari JP, JDirectItems, Mandarake, Amazon JP y HLJ."""
+
+from __future__ import annotations
+
+import json
+import re
+from urllib.parse import quote_plus
+
+import httpx
+from bs4 import BeautifulSoup
+
+from pricehunter.connectors.base import (
+    BaseConnector,
+    build_proxy_url,
+    detect_condition_hint,
+    detect_jp_seller_type,
+    make_external_id,
+    parse_jpy_price,
+)
+from pricehunter.db.models import RawListing
+
+
+class SurugayaJPConnector(BaseConnector):
+    """Scraper para Suruga-ya Japón (suruga-ya.jp)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search?category=5&search_word={quote_plus(query)}&inStock=Off"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "ja-JP,ja;q=0.9"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        cards = soup.select(".item_box, .item, div[class*='item_box']")
+        for card in cards:
+            link_el = card.select_one("p.title a, .title a, a[href*='/product/detail/']")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one(".price_teika strong, .price strong, .price_teika, .item_price")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else card.get_text(" ", strip=True))
+            if not title or not price:
+                continue
+            sold_out = "品切れ" in card.get_text(" ", strip=True)
+            img_el = card.select_one("img")
+            img_url = self.resolve_url(img_el.get("src", "")) if img_el and img_el.get("src") else ""
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=build_proxy_url(href, self.proxy_name),
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="Suruga-ya JP Oficial",
+                    seller_type="official_shop",
+                    condition_hint=detect_condition_hint(title),
+                    in_stock=not sold_out,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class SurugayaENConnector(BaseConnector):
+    """Scraper para Suruga-ya Internacional (suruga-ya.com, con campañas Free Shipping)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/en/products?keyword={quote_plus(query)}&btn_search="
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        for card in soup.select(".product-item, .item-box, .list-product li, article"):
+            link_el = card.select_one("a[href*='/en/product/'], .product-name a, h2 a, h3 a")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one(".price-sale, .price, [class*='price']")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            img_el = card.select_one("img")
+            img_url = self.resolve_url(img_el.get("src", "")) if img_el and img_el.get("src") else ""
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=href,  # Envío internacional directo
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="Suruga-ya Internacional",
+                    seller_type="official_shop",
+                    condition_hint=detect_condition_hint(title),
+                    in_stock="out of stock" not in card.get_text(" ", strip=True).lower(),
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class MercariJPConnector(BaseConnector):
+    """Parser de Mercari Japan con detección de Mercari Shops oficiales (Mandarake, Suruga-ya, etc.)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search?keyword={quote_plus(query)}&status=on_sale"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "ja-JP,ja;q=0.9"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        extra_kw = self.config.get("official_shop_keywords", [])
+
+        # 1. Intentar __NEXT_DATA__ si está presente en SSR
+        next_data = soup.select_one("script#__NEXT_DATA__")
+        if next_data and next_data.string:
+            try:
+                payload = json.loads(next_data.string)
+                items = self._extract_next_items(payload)
+                for item in items:
+                    title = str(item.get("name") or item.get("title") or "").strip()
+                    price = float(item.get("price") or 0)
+                    item_id = str(item.get("id") or "")
+                    if not title or price < 100 or not item_id:
+                        continue
+                    is_shop = item_id.startswith("shops_") or bool(item.get("shopName")) or item.get("itemType") == "ITEM_TYPE_BEYOND"
+                    seller = str(item.get("shopName") or item.get("sellerName") or ("Mercari Shops" if is_shop else "Vendedor Particular"))
+                    seller_type = detect_jp_seller_type(seller, extra_kw)
+                    if is_shop and seller_type == "private_reseller":
+                        seller_type = "official_shop"
+                    if self.official_sellers_only and seller_type != "official_shop":
+                        continue
+                    path = f"/shops/product/{item_id}" if is_shop and not item_id.startswith("m") else f"/item/{item_id}"
+                    href = self.resolve_url(path)
+                    thumbs = item.get("thumbnails") or []
+                    results.append(
+                        RawListing(
+                            external_id=item_id,
+                            title=title,
+                            url=href,
+                            proxy_url=build_proxy_url(href, self.proxy_name),
+                            price_original=price,
+                            currency="JPY",
+                            seller_name=seller,
+                            seller_type=seller_type,
+                            condition_hint=detect_condition_hint(title),
+                            in_stock=str(item.get("status", "on_sale")).lower() in ("on_sale", "item_status_on_sale", "1", "true"),
+                            image_url=thumbs[0] if thumbs else "",
+                        )
+                    )
+                    if len(results) >= max_results:
+                        return results
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+
+        # 2. Fallback por tarjetas HTML estándar
+        for card in soup.select("li[data-testid='item-cell'], .merItemThumbnail, a[href*='/item/'], a[href*='/shops/product/']"):
+            link_el = card if card.name == "a" else card.select_one("a[href*='/item/'], a[href*='/shops/product/']")
+            if not link_el:
+                continue
+            href = self.resolve_url(link_el.get("href", ""))
+            title_el = card.select_one("[data-testid='thumbnail-item-name'], .itemName, span[title], img[alt]")
+            title = ""
+            if title_el:
+                title = title_el.get("alt") if title_el.name == "img" else title_el.get_text(" ", strip=True)
+            title = (title or link_el.get_text(" ", strip=True)).strip()
+            price_el = card.select_one("[data-testid='price'], .number, [class*='price']")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else card.get_text(" ", strip=True))
+            if not title or not price:
+                continue
+            seller_el = card.select_one("[data-testid='shop-name'], .shop-name")
+            seller_name = seller_el.get_text(" ", strip=True) if seller_el else ""
+            is_shop = "/shops/product/" in href or bool(seller_name)
+            if not seller_name:
+                seller_name = "Mercari Shops" if is_shop else "Particular Mercari"
+            seller_type = detect_jp_seller_type(f"{seller_name} {title}", extra_kw)
+            if is_shop and seller_type == "private_reseller":
+                seller_type = "official_shop"
+            if self.official_sellers_only and seller_type != "official_shop":
+                continue
+            img_el = card.select_one("img")
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=build_proxy_url(href, self.proxy_name),
+                    price_original=price,
+                    currency="JPY",
+                    seller_name=seller_name,
+                    seller_type=seller_type,
+                    condition_hint=detect_condition_hint(title),
+                    in_stock="sold" not in card.get_text(" ", strip=True).lower(),
+                    image_url=img_el.get("src", "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+    @staticmethod
+    def _extract_next_items(obj: object) -> list[dict]:
+        found: list[dict] = []
+        if isinstance(obj, dict):
+            if "items" in obj and isinstance(obj["items"], list):
+                found.extend([x for x in obj["items"] if isinstance(x, dict) and "price" in x])
+            for v in obj.values():
+                found.extend(MercariJPConnector._extract_next_items(v))
+        elif isinstance(obj, list):
+            for el in obj:
+                found.extend(MercariJPConnector._extract_next_items(el))
+        return found
+
+
+class JDirectShoppingConnector(BaseConnector):
+    """Scraper para JDirectItems Shopping (ex Yahoo! Shopping Japan)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search?p={quote_plus(query)}&X=2"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "ja-JP,ja;q=0.9"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        cards = soup.select("li.LoopList__item, div[class*='SearchResult_SearchResult__item'], .elItem")
+        for card in cards:
+            link_el = card.select_one("a[href*='store.shopping.yahoo.co.jp'], a[class*='Title'], h2 a, h3 a")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one("[class*='Price'], .elPriceValue, .price")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else card.get_text(" ", strip=True))
+            if not title or not price:
+                continue
+            seller_el = card.select_one("[class*='StoreName'], .elStoreName")
+            seller = seller_el.get_text(" ", strip=True) if seller_el else "Tienda JDirectItems"
+            seller_type = detect_jp_seller_type(seller)
+            if seller_type == "private_reseller":
+                seller_type = "retail_store"
+            img_el = card.select_one("img")
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=build_proxy_url(href, self.proxy_name),
+                    price_original=price,
+                    currency="JPY",
+                    seller_name=seller,
+                    seller_type=seller_type,
+                    condition_hint=detect_condition_hint(title),
+                    in_stock=True,
+                    image_url=img_el.get("src", "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class MandarakeConnector(BaseConnector):
+    """Scraper directo para Mandarake (order.mandarake.co.jp)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/order/listPage/list?soldOut=1&keyword={quote_plus(query)}&lang=en"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9,ja;q=0.7"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        for card in soup.select(".entry .block, .thumlarge .block, div.block"):
+            link_el = card.select_one(".title a, a[href*='/order/detailPage/item']")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one(".price p, .price")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            shop_el = card.select_one(".shop")
+            shop_name = f"Mandarake {shop_el.get_text(strip=True)}" if shop_el else "Mandarake"
+            img_el = card.select_one("img")
+            sold_out = "sold out" in card.get_text(" ", strip=True).lower()
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=href,  # Mandarake envía directo internacionalmente
+                    price_original=price,
+                    currency="JPY",
+                    seller_name=shop_name,
+                    seller_type="official_shop",
+                    condition_hint=detect_condition_hint(title),
+                    in_stock=not sold_out,
+                    image_url=self.resolve_url(img_el.get("src", "")) if img_el and img_el.get("src") else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class AmazonJPConnector(BaseConnector):
+    """Scraper resiliente para Amazon Japan (amazon.co.jp)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/-/en/s?k={quote_plus(query)}"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9,ja;q=0.8"})
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        for card in soup.select("div[data-component-type='s-search-result']"):
+            asin = (card.get("data-asin") or "").strip()
+            h2_el = card.select_one("h2")
+            link_el = card.select_one("h2 a, a[href*='/dp/']")
+            if not link_el:
+                continue
+            title = (h2_el.get_text(" ", strip=True) if h2_el else link_el.get_text(" ", strip=True)).strip()
+            href = self.resolve_url(link_el.get("href", "").split("?")[0])
+            # Exigir precio activo de Buy Box (.a-price) para evitar publicaciones "See All Buying Options" sin stock directo
+            price_el = card.select_one("span.a-price span.a-offscreen, span.a-price-whole")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not title or not price:
+                continue
+            ext_id = asin or make_external_id(self.slug, href, title)
+            if ext_id in seen:
+                continue
+            seen.add(ext_id)
+            img_el = card.select_one("img.s-image")
+            results.append(
+                RawListing(
+                    external_id=ext_id,
+                    title=title,
+                    url=href,
+                    proxy_url=href,  # Amazon JP muchas veces envía directo o vía proxy
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="Amazon Japan",
+                    seller_type="retail_store",
+                    condition_hint=detect_condition_hint(title),
+                    in_stock=True,
+                    image_url=img_el.get("src", "") if img_el else "",
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class HLJConnector(BaseConnector):
+    """Scraper para HobbyLink Japan (hlj.com — Private Warehouse + livePrice JSON)."""
+
+    async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
+        url = (
+            self.search_url_template.format(query=quote_plus(query))
+            if self.search_url_template
+            else f"{self.base_url}/search/?Word={quote_plus(query)}&StockLevel=In+Stock"
+        )
+        html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9"})
+        items = self.parse_html(html, max_results=max_results)
+        if items:
+            return items
+        # Si los precios se cargan vía /search/livePrice/, resolverlos en lote
+        return await self._parse_with_live_prices(client, html, max_results=max_results)
+
+    async def _parse_with_live_prices(
+        self, client: httpx.AsyncClient, html: str, max_results: int = 12
+    ) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        stubs: list[dict] = []
+        codes: list[str] = []
+        for card in soup.select(".search-widget-block")[:max_results]:
+            link_el = card.select_one(".product-item-name a, a.item-img-wrapper")
+            if not link_el:
+                continue
+            title_el = card.select_one(".product-item-name")
+            title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
+            href = self.resolve_url(link_el.get("href", ""))
+            stock_div = card.select_one("div[id$='_stock']")
+            code = stock_div["id"].rsplit("_stock", 1)[0] if stock_div and stock_div.get("id") else ""
+            if not title or not code:
+                continue
+            img_el = card.select_one("img")
+            img_url = ""
+            if img_el:
+                src = img_el.get("data-src") or img_el.get("src") or ""
+                if src:
+                    img_url = "https:" + src if src.startswith("//") else self.resolve_url(src)
+            stubs.append({"code": code, "title": title, "href": href, "img_url": img_url})
+            codes.append(code)
+
+        if not codes:
+            return []
+
+        price_data: dict = {}
+        try:
+            r = await client.get(
+                f"{self.base_url}/search/livePrice/",
+                params={"item_codes": ",".join(codes)},
+                headers={"User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest"},
+                timeout=12.0,
+            )
+            if r.status_code == 200:
+                price_data = r.json()
+        except Exception:
+            return []
+
+        results: list[RawListing] = []
+        for st in stubs:
+            info = price_data.get(st["code"]) or {}
+            raw_jpy = info.get("JPYspecial_price") or info.get("JPYprice")
+            try:
+                price = float(str(raw_jpy).replace(",", "")) if raw_jpy else 0.0
+            except ValueError:
+                price = 0.0
+            if price < 100:
+                continue
+            in_stock = self.is_live_item_in_stock(info)
+            results.append(
+                RawListing(
+                    external_id=st["code"],
+                    title=st["title"],
+                    url=st["href"],
+                    proxy_url=st["href"],
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="HobbyLink Japan (HLJ)",
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=in_stock,
+                    image_url=st["img_url"],
+                )
+            )
+        return results
+
+    @staticmethod
+    def is_live_item_in_stock(info: dict) -> bool:
+        """Valida stock real en HLJ descartando backorder, preorder sin stock, orderstop y discontinued."""
+        code = str(info.get("stockStatusCode") or "").strip().lower()
+        avail = str(info.get("availability") or "").strip().lower()
+        expl = str(info.get("delivery_explanation_text") or "").strip().lower()
+        if "temporarily out of stock" in expl or "out of stock" in expl:
+            return False
+        if code in ("backorder", "orderstop", "discontinued", "outofstock", "oos", "future"):
+            return False
+        if any(w in avail for w in ("backorder", "out of stock", "discontinued", "order stop", "preorder", "future")):
+            return False
+        if code in ("instock", "in_stock", "lowstock", "low_stock") or avail in ("in stock", "low stock"):
+            return True
+        # Fallback por inventario virtual numérico si el código viene vacío
+        try:
+            return int(str(info.get("virtual_inventory") or "0")) > 0
+        except ValueError:
+            return False
+
+    def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        for card in soup.select(".search-widget-block, .product-list-item, .product-item"):
+            link_el = card.select_one(".product-item-name a, a[href*='/1-144-'], a[href*='/product/'], h3 a")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            href = self.resolve_url(link_el.get("href", ""))
+            price_el = card.select_one(".price, .product-price")
+            price_text = price_el.get_text(" ", strip=True) if price_el else ""
+            price = parse_jpy_price(price_text)
+            if not title or not price:
+                continue
+            stock_text = card.get_text(" ", strip=True).lower()
+            in_stock = not any(w in stock_text for w in ("discontinued", "out of stock", "order stop"))
+            img_el = card.select_one("img")
+            img_url = ""
+            if img_el:
+                src = img_el.get("data-src") or img_el.get("src") or ""
+                if src:
+                    img_url = "https:" + src if src.startswith("//") else self.resolve_url(src)
+            results.append(
+                RawListing(
+                    external_id=make_external_id(self.slug, href, title),
+                    title=title,
+                    url=href,
+                    proxy_url=href,
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="HobbyLink Japan (HLJ)",
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=in_stock,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
