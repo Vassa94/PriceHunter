@@ -498,3 +498,45 @@ def test_ai_classifier_multimodal_box_vision_tiebreaker(tmp_path: Path):
         out2 = clf.evaluate_batch(kit_epyon, "mercadolibre_ar", "AR", [ambiguous_ml])
         assert out2[0][1].is_match is True
         assert fake_client.interactions.create.call_count == 2
+
+
+def test_non_bandai_official_plamo_kit_passes_heuristics_and_v2_query_cache(tmp_path: Path):
+    """Kits oficiales de otras marcas (Sentinel PLAIOBOT, MODEROID, Kotobukiya) son aceptados y no fuerzan Bandai."""
+    kit_gl = {
+        "id": 99,
+        "name": "PLAIOBOT Tengen Toppa Gurren Lagann",
+        "grade": "OTHER",
+        "scale": "N/A",
+        "required_keywords": ["plaiobot", "gurren", "lagann"],
+        "excluded_keywords": ["riobot", "figma"],
+        "queries_jp": ["PLAIOBOT 天元突破グレンラガン"],
+    }
+    sentinel_listing = RawListing(
+        external_id="sentinel-gl",
+        title="Sentinel PLAIOBOT Tengen Toppa Gurren Lagann Model Kit",
+        url="https://solarisjapan.com/products/plaiobot-gurren-lagann",
+        price_original=48.0,
+        currency="USD",
+        seller_name="Solaris Japan",
+        seller_type="official_shop",
+    )
+    ev = heuristic_evaluate(kit_gl, sentinel_listing, "JP")
+    assert ev.is_match is True
+    assert ev.is_authentic_bandai is True
+
+    # Verificar que una entrada vieja sin prefijo v2: en ai_query_cache NO devuelve nombres alucinados viejos
+    db = Database(tmp_path / "v2cache.db")
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT INTO ai_query_cache (query_key, result_json, model_used, created_at) VALUES (?, ?, ?, ?)",
+            (
+                "gurren lagann",
+                json.dumps({"official_name": "PLAHO-LUCK 03 Gurren Lagann", "selection_reason": "old", "query_jp": "x", "query_en": "x", "query_ar": "x"}),
+                "old",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+    clf = AIClassifier(db)
+    plan, src = clf.optimize_search_queries("gurren lagann")
+    assert src == "heuristic"
+    assert "PLAHO-LUCK" not in plan.official_name

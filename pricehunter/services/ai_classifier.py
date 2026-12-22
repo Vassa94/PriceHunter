@@ -135,12 +135,12 @@ DISTINCT_VARIANT_MARKERS: tuple[str, ...] = (
 
 class CompactVerdict(BaseModel):
     i: int = Field(description="Índice del listado.")
-    m: bool = Field(description="True si coincide exactamente con el kit (grado, escala y variante).")
-    b: bool = Field(description="True si es Bandai original (no bootleg).")
+    m: bool = Field(description="True si coincide exactamente con el kit (marca/línea, grado, escala y variante).")
+    b: bool = Field(description="True si es producto oficial auténtico de su fabricante real (Bandai, Sentinel, Good Smile, Kotobukiya, etc.; False solo si es bootleg/copia).")
     c: str = Field(description="Condición: new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown.")
     s: str = Field(description="Vendedor: official_shop|retail_store|private_reseller|unknown.")
     r: str = Field(description="Motivo corto (<=60 chars).")
-    img: bool = Field(default=False, description="True solo si el título omite grado/escala pero coincide el Mobile Suit y conviene mirar la foto de la caja.")
+    img: bool = Field(default=False, description="True solo si el título omite grado/escala pero coincide el modelo y conviene mirar la foto de la caja.")
 
 
 class CompactBatchResponse(BaseModel):
@@ -148,10 +148,10 @@ class CompactBatchResponse(BaseModel):
 
 
 class BoxVisionVerdict(BaseModel):
-    m: bool = Field(description="True si la caja/foto confirma el kit exacto (grado, escala y variante).")
-    b: bool = Field(description="True si el logo de la caja es Bandai / Bandai Namco original.")
+    m: bool = Field(description="True si la caja/foto confirma el kit exacto (marca/línea, grado, escala y variante).")
+    b: bool = Field(description="True si el logo de la caja corresponde al fabricante oficial real (Bandai, Sentinel, Good Smile, Kotobukiya, etc., no bootleg).")
     c: str = Field(description="Condición: new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown.")
-    r: str = Field(description="Qué dice la caja (ej: 'Caja RG 1/144 Gundam Epyon Bandai', <=70 chars).")
+    r: str = Field(description="Qué dice la caja (ej: 'Caja RG 1/144 Gundam Epyon Bandai' o 'PLAIOBOT Gurren Lagann Sentinel', <=70 chars).")
 
 
 def compute_listing_hash(kit_id: int, store_slug: str, listing: RawListing) -> str:
@@ -469,9 +469,10 @@ class AIClassifier:
         key = " ".join((kit_name or "").strip().lower().split())
         if not key:
             return heuristic_query_plan(kit_name), "heuristic"
+        cache_key = f"v2:{key}"
 
         with self.db.connect() as conn:
-            row = conn.execute("SELECT result_json, model_used FROM ai_query_cache WHERE query_key = ?", (key,)).fetchone()
+            row = conn.execute("SELECT result_json, model_used FROM ai_query_cache WHERE query_key = ?", (cache_key,)).fetchone()
         if row:
             try:
                 cached_plan = QueryPlan.model_validate_json(row["result_json"])
@@ -485,19 +486,26 @@ class AIClassifier:
             return heuristic_query_plan(kit_name), "heuristic"
 
         prompt = (
-            f"Consulta del usuario sobre model kit Bandai: '{kit_name.strip()}'.\n"
-            "REGLA DE SELECCIÓN DE MOLDE:\n"
-            "- Si el usuario NO especifica un año ni una edición vieja concreta, elegí SIEMPRE el molde Bandai más reciente y mejor valorado por la comunidad Gunpla para ese Mobile Suit "
-            "(ej: si pide 'RX-78-2' sin grado -> 'RG 1/144 RX-78-2 Gundam Ver. 2.0' 2024; si pide 'HG RX-78-2' -> 'HGUC 1/144 RX-78-2 Gundam Revive' 2015; si pide 'Zeta Gundam' -> 'MG 1/100 Zeta Gundam Ver.Ka' 2023; si pide 'Aerial' -> 'HG 1/144 Gundam Aerial' 2022 o 'FM 1/100 Gundam Aerial' 2023; evitar moldes antiguos/frágiles y evitar variantes Clear/Titanium/P-Bandai salvo que el usuario las pida).\n"
-            "- Si el usuario SÍ especifica un grado (HG/RG/MG/PG/FM) o un año concreto, respetalo estrictamente eligiendo el mejor/más nuevo molde dentro de ese grado o año.\n\n"
-            "Devolvé el JSON oficial Bandai:\n"
-            "- official_name: nombre oficial completo Bandai Hobby con grado, escala y versión exacta.\n"
-            "- mold_year: año de lanzamiento del molde elegido (entero).\n"
-            "- selection_reason: frase corta en español explicando por qué es el molde recomendado/más nuevo (<=90 chars).\n"
-            "- query_jp: búsqueda corta en japonés oficial Bandai (katakana) para Suruga-ya/Mercari/JDirect.\n"
-            "- query_en: búsqueda corta en inglés para HLJ/Amazon JP/Mandarake.\n"
-            "- query_ar: SOLO 2 o 3 palabras núcleo del Mobile Suit SIN escala ('1/144', '1/100'), SIN 'Ver.' y SIN prefijo de grado si limita la búsqueda (ej: 'RX-78-2', 'Wing Gundam Zero', 'Gundam Epyon', 'Gundam Aerial'), porque Tiendanube/WooCommerce/Wix fallan si una sola palabra difiere.\n"
-            "- grade, scale, box_tier (small/medium/large/xl), required_keywords (2-3), excluded_keywords (otras escalas/grados, moldes viejos si aplica, decals, metal parts, variantes especiales)."
+            f"Consulta del usuario sobre un model kit (plamo / Gunpla / mecha): '{kit_name.strip()}'.\n"
+            "REGLAS IMPORTANTES:\n"
+            "1. Identificá el FABRICANTE y LÍNEA REAL del model kit: puede ser Bandai (Gunpla HG/RG/MG/PG/FM, 30MM, Figure-rise) "
+            "O de otros fabricantes oficiales de model kits como Sentinel (PLAIOBOT), Good Smile Company (MODEROID), Kotobukiya (HMM/Frame Arms/Megami Device), "
+            "Tamiya, Hasegawa, Aoshima, Motor Nuclear, etc.\n"
+            "2. NUNCA inventes ni alucines una línea ni un nombre ficticio ni fuerces a Bandai si el kit real no es Bandai "
+            "(ej: 'Gurren Lagann' sin marca -> 'PLAIOBOT Tengen Toppa Gurren Lagann' de Sentinel o 'MODEROID Gurren Lagann' de Good Smile; nunca inventes nombres inexistentes).\n"
+            "3. Si el usuario especifica marca, línea, grado o año (ej. 'PLAIOBOT Gurren Lagann', 'HG Aerial', 'MG Barbatos'), respetalo estrictamente. "
+            "Si es genérico sin año, elegí el molde real más reciente y mejor valorado por la comunidad (ej. 'RX-78-2' -> 'RG 1/144 RX-78-2 Gundam Ver. 2.0' 2024; "
+            "'HG RX-78-2' -> 'HGUC 1/144 RX-78-2 Gundam Revive' 2015; 'Aerial' -> 'HG 1/144 Gundam Aerial' 2022).\n"
+            "4. Si no estás 100% seguro de un nombre de línea específico, mantené el nombre real buscado por el usuario limpio sin inventar prefijos.\n\n"
+            "Devolvé el JSON del kit:\n"
+            "- official_name: nombre oficial REAL del kit con línea/grado/escala reales (sin inventar).\n"
+            "- mold_year: año real de lanzamiento (entero o null si no estás seguro).\n"
+            "- selection_reason: frase corta en español explicando por qué se eligió ese kit/fabricante (<=90 chars).\n"
+            "- query_jp: búsqueda corta en japonés real del kit para Suruga-ya/Mercari/JDirect.\n"
+            "- query_en: búsqueda corta en inglés para HLJ/Amazon JP/Mandarake/Solaris.\n"
+            "- query_ar: SOLO 2 o 3 palabras núcleo del nombre SIN escala ('1/144', '1/100') y SIN prefijos raros (ej: 'Gurren Lagann', 'RX-78-2', 'Gundam Epyon', 'Gundam Aerial'), porque Tiendanube/PrestaShop/WooCommerce fallan si una palabra sobra.\n"
+            "- grade (HG/RG/MG/PG/FM/SD/30MM o OTHER si no es Gunpla), scale ('1/144', '1/100', '1/60' o 'N/A'), box_tier (small/medium/large/xl), "
+            "required_keywords (2-3 palabras clave reales del modelo), excluded_keywords (otras escalas/grados, decals, metal parts, variantes especiales)."
         )
         text, model_used = self._invoke_with_fallback(prompt, QueryPlan.model_json_schema(), cfg)
         if text:
@@ -506,7 +514,7 @@ class AIClassifier:
                 with self.db.connect() as conn:
                     conn.execute(
                         "INSERT OR REPLACE INTO ai_query_cache (query_key, result_json, model_used, created_at) VALUES (?, ?, ?, ?)",
-                        (key, plan.model_dump_json(), model_used, utcnow_iso()),
+                        (cache_key, plan.model_dump_json(), model_used, utcnow_iso()),
                     )
                 return plan, model_used
             except Exception as exc:
@@ -734,10 +742,11 @@ class AIClassifier:
 
         prompt = (
             f"Mirá la foto de la caja/producto del listado '{listing.title}' y determiná si corresponde "
-            f"EXACTAMENTE al model kit Bandai '{kit['name']}' (grado={kit.get('grade')}, escala={kit.get('scale')}).\n"
-            "Leé el logo de grado en la caja (RG, HG, MG, PG, SD, EG, Gundam Universe, Robot Spirits), "
-            "el nombre del Mobile Suit, la variante y el logo Bandai / Bandai Namco.\n"
-            "Si es una figura armada (Gundam Universe / Robot Spirits / Infinity) o un grado/variante diferente, m=false."
+            f"EXACTAMENTE al model kit '{kit['name']}' (grado={kit.get('grade')}, escala={kit.get('scale')}).\n"
+            "Leé el logo de grado/línea en la caja (RG, HG, MG, PG, SD, EG, PLAIOBOT, MODEROID, HMM, Frame Arms, Gundam Universe, Robot Spirits), "
+            "el nombre del modelo, la variante y el logo del fabricante oficial (Bandai, Sentinel, Good Smile, Kotobukiya, etc.).\n"
+            "Si es una figura armada (Gundam Universe / Robot Spirits / Riobot / Figma / Revoltech) o un grado/línea/variante diferente, m=false. "
+            "b=true si es producto oficial del fabricante real del kit (false solo si es bootleg/copia)."
         )
         payload = [
             {"type": "image", "mime_type": ctype, "data": img_b64},
@@ -785,11 +794,11 @@ class AIClassifier:
             for idx, store, item, _, _ in chunk
         ]
         prompt = (
-            f"Validá model kit Bandai exacto: '{kit['name']}' (excl:{kit.get('excluded_keywords', '[]')}). "
-            "Nota AR/ML: tiendas de catálogo suelen titular 'Figura Gundam ... (SKU Bandai 7 dígitos)' omitiendo RG/HG/1/144. "
-            "Si el título omite grado/escala pero coincide el Mobile Suit Bandai sin contradecir el grado, poné m=false y img=true para verificar la foto de la caja.\n"
-            "m=match exacto(grado/escala/variante), b=Bandai original(no Daban/JMS), "
-            "c=new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown (rechazar armados/junk/decals), "
+            f"Validá model kit exacto: '{kit['name']}' (excl:{kit.get('excluded_keywords', '[]')}). "
+            "Nota AR/ML: tiendas de catálogo suelen titular 'Figura Gundam ... (SKU 7 dígitos)' omitiendo RG/HG/1/144. "
+            "Si el título omite grado/escala pero coincide el modelo sin contradecir el grado/línea, poné m=false y img=true para verificar la foto de la caja.\n"
+            "m=match exacto(línea/grado/escala/variante), b=fabricante oficial auténtico del kit (Bandai, Sentinel, Good Smile, Kotobukiya, etc.; false SOLO si es bootleg/copia Daban/JMS/KO), "
+            "c=new_unbuilt|opened_unbuilt|built|junk_parts|accessory_only|unknown (rechazar armados/junk/decals/figuras armadas), "
             "s=official_shop|retail_store|private_reseller|unknown, img=bool.\n"
             f"Items:{json.dumps(compact_items, ensure_ascii=False, separators=(',', ':'))}"
         )
