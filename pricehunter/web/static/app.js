@@ -2022,10 +2022,16 @@ document.addEventListener("DOMContentLoaded", async () => {
             .join("") +
           `</tbody></table></div>`
         : `<p class="muted" style="margin-top:0.75rem;">No se encontraron coincidencias válidas en stock en la caché global para "${escapeHtml(q)}"${data.can_punctual_disambiguate ? ". Si es un modelo específico/raro, tocá <strong>Desambiguar en vivo</strong> para consultar puntualmente las tiendas faltantes." : "."}</p>`;
+      const missingNames = Array.isArray(data.missing_store_names) ? data.missing_store_names.map(shortStoreName) : [];
+      const missingListTxt = missingNames.length ? missingNames.join(", ") : `${data.missing_stores_count} tiendas parciales`;
       const disambBtn = data.can_punctual_disambiguate
-        ? `<button type="button" class="btn btn-sm" onclick="runDiscoverPunctual()" title="Consulta puntual solo en las ${data.missing_stores_count} tiendas donde el barrido global no trajo coincidencias">Desambiguar en vivo (${data.missing_stores_count})</button>`
+        ? `<button type="button" class="btn btn-sm" onclick="runDiscoverPunctual()" title="Consultar en vivo solo en tiendas con barrido parcial: ${escapeHtml(missingListTxt)}">Buscar en vivo (${data.missing_stores_count} parciales)</button>`
         : "";
-      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} ${cacheBadge} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}</div><div class="row-actions">${disambBtn}<button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
+      const partialNote =
+        data.can_punctual_disambiguate && missingNames.length
+          ? `<div class="kit-meta" style="margin-top:0.35rem;">Tiendas con caché parcial sin coincidencia: <strong>${escapeHtml(missingListTxt)}</strong> (las demás ya tienen catálogo completo en caché).</div>`
+          : "";
+      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} ${cacheBadge} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}${partialNote}</div><div class="row-actions">${disambBtn}<button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
     } catch (err) {
       out.innerHTML = `<p style="color:var(--red-text);">Error buscando: ${escapeHtml(err.message)}</p>`;
     } finally {

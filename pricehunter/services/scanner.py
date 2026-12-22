@@ -906,10 +906,10 @@ class ScanService:
 
         cache_stores_used = 0
         punctual_queries_made = 0
-        missing_punctual_stores = 0
+        missing_punctual_stores: list[str] = []
 
         async def _query_one(client: httpx.AsyncClient, store: dict[str, Any]):
-            nonlocal cache_stores_used, punctual_queries_made, missing_punctual_stores
+            nonlocal cache_stores_used, punctual_queries_made
             connector = get_connector(store, proxy_name=proxy_name)
             s_id = int(store["id"])
 
@@ -954,11 +954,11 @@ class ScanService:
                     )
                     if local_hits or is_complete or is_blocked or already_checked or not punctual_fallback:
                         if not local_hits and not is_complete and not is_blocked and not already_checked:
-                            missing_punctual_stores += 1
+                            missing_punctual_stores.append(str(store["name"]))
                         return store, local_hits, None
                 elif is_blocked or already_checked or not punctual_fallback:
                     if not is_blocked and not is_complete and not already_checked:
-                        missing_punctual_stores += 1
+                        missing_punctual_stores.append(str(store["name"]))
                     return store, [], cat_err
 
             # Consulta puntual solo cuando global_sweep está desactivado o el usuario pidió desambiguación en vivo
@@ -1060,8 +1060,9 @@ class ScanService:
             "ai_tokens": classifier.tokens_used_in_run,
             "cache_stores_used": cache_stores_used,
             "punctual_queries_made": punctual_queries_made,
-            "can_punctual_disambiguate": (missing_punctual_stores > 0) and not punctual_fallback,
-            "missing_stores_count": missing_punctual_stores,
+            "can_punctual_disambiguate": (len(missing_punctual_stores) > 0) and not punctual_fallback,
+            "missing_stores_count": len(missing_punctual_stores),
+            "missing_store_names": missing_punctual_stores,
             "results": combined,
             "errors": errors,
         }
