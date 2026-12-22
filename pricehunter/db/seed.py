@@ -343,33 +343,35 @@ def seed_initial_data(db: Database) -> dict[str, int]:
     kits_added = 0
 
     with db.connect() as conn:
-        for s in INITIAL_STORES:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO stores (
-                    slug, name, region, currency, adapter, base_url, search_url_template,
-                    trust_level, supports_free_shipping, official_sellers_only,
-                    config_json, enabled, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    s["slug"],
-                    s["name"],
-                    s["region"],
-                    s["currency"],
-                    s["adapter"],
-                    s["base_url"],
-                    s["search_url_template"],
-                    s["trust_level"],
-                    s["supports_free_shipping"],
-                    s["official_sellers_only"],
-                    json.dumps(s.get("config_json", {}), ensure_ascii=False),
-                    s["enabled"],
-                    now,
-                ),
-            )
-            if cur.rowcount:
-                stores_added += 1
+        existing_stores = conn.execute("SELECT COUNT(*) FROM stores").fetchone()[0]
+        if existing_stores == 0:
+            for s in INITIAL_STORES:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO stores (
+                        slug, name, region, currency, adapter, base_url, search_url_template,
+                        trust_level, supports_free_shipping, official_sellers_only,
+                        config_json, enabled, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        s["slug"],
+                        s["name"],
+                        s["region"],
+                        s["currency"],
+                        s["adapter"],
+                        s["base_url"],
+                        s["search_url_template"],
+                        s["trust_level"],
+                        s["supports_free_shipping"],
+                        s["official_sellers_only"],
+                        json.dumps(s.get("config_json", {}), ensure_ascii=False),
+                        s["enabled"],
+                        now,
+                    ),
+                )
+                if cur.rowcount:
+                    stores_added += 1
 
         existing_kits = conn.execute("SELECT COUNT(*) FROM kits").fetchone()[0]
         if existing_kits == 0:
