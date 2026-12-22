@@ -16,10 +16,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-23" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-24" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-23" defer></script>
+  <script src="/static/app.js?v={{ version }}-24" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -346,7 +346,8 @@
           <div class="panel-head">
             <h2>Parámetros de Importación y Cotización</h2>
             <div class="row-actions">
-              <button type="button" id="btn-landed-preset-cons" class="btn btn-sm btn-ghost" title="Ajusta envío prorrateado por paquete consolidado de 2-3 cajas (JPFans + MEP)">✨ Preset Consolidado 2-3 cajas</button>
+              <button type="button" id="btn-landed-preset-cons" class="btn btn-sm btn-ghost" title="Consolidado 2-3 cajas por Correo AR (EMS · MEP + 4% Brubank/JPFans · 50% sobre USD 50)">EMS Consolidado</button>
+              <button type="button" id="btn-landed-preset-ups" class="btn btn-sm btn-ghost" title="Consolidado 2-3 cajas por UPS-D Courier Privado (MEP + 4% · 21% IVA hasta USD 400 · gestión UPS $18.000)">UPS-D Courier</button>
               <span id="dirty-landed" class="badge badge-warn hidden">Sin guardar</span>
             </div>
           </div>

@@ -90,12 +90,14 @@ _GENERIC_MODEL_CODE_RE = re.compile(
 )
 _VARIANT_CODE_KEEP_RE = re.compile(r"(?:04ff|ff$|f91|rx-78|ms-06[sc]?$|gp0\d)", re.I)
 
-# Descarte rápido de accesorios/herramientas que no son model kits
+# Descarte rápido de accesorios/herramientas/bootlegs que no son model kits oficiales
 _NOISE_PATTERNS = (
     "decal", "calcoman", "water slide", "水転写", "action base", "stand base",
     "nipper", "alicate", "pinza", "gundam marker", "marcador", "pintura",
     "tamiya cement", "pegamento", "panel line", "lija", "pincel", "cutter",
     "metal parts", "etching", "エッチング", "led unit", "solo caja", "manual",
+    "alternativo", "generico", "imitacion", "bootleg", "daban", "tipo bandai",
+    "estilo bandai", "sin caja", "replica", "gao gao", "dragon momoko",
 )
 
 
@@ -243,7 +245,7 @@ class MarketIndexService:
             ident_by_ext = {str(r["external_id"]): dict(r) for r in ident_rows}
 
             # Cargar kits activos de Watchlist para vincular títulos JP/EN/AR al mismo canonical_key (Tier 2)
-            wl_kits = [dict(r) for r in conn.execute("SELECT id, name, grade, scale, queries_jp, queries_en, queries_ar, required_keywords FROM kits").fetchall()]
+            wl_kits = [dict(r) for r in conn.execute("SELECT id, name, grade, scale, msrp_jpy, jan_code, queries_jp, queries_en, queries_ar, required_keywords FROM kits").fetchall()]
             wl_canonical: list[tuple[dict[str, Any], str, str, str, str]] = []
             for k in wl_kits:
                 ck, _, cg, cs = canonicalize_title(str(k["name"]), grade_hint=str(k.get("grade") or ""))
@@ -286,10 +288,13 @@ class MarketIndexService:
                     else:
                         ck, cname, grade, scale = canonicalize_title(item.title)
                 else:
-                    # Tier 2: si coincide claramente con un kit de Watchlist (incluye japonés katakana), heredar su clave canónica
+                    # Tier 2: si coincide claramente con un kit de Watchlist (sin contradecir grado ni caer bajo piso anti-bootleg ML)
+                    item_grade_raw, _ = extract_grade_and_scale(item.title)
                     matched_wl = None
                     if is_valid and item.in_stock:
                         for wk, wck, wname, wgrade, wscale in wl_canonical:
+                            if item_grade_raw != "OTHER" and wgrade != "OTHER" and item_grade_raw != wgrade:
+                                continue
                             q_ar = ""
                             try:
                                 qa_list = json.loads(wk.get("queries_ar") or "[]")
@@ -297,6 +302,11 @@ class MarketIndexService:
                             except Exception:
                                 pass
                             if MercadoLibreARConnector.match_catalog_for_kit([item], wk, query_ar=q_ar, max_results=1):
+                                # Piso anti-bootleg en ML AR: descartar si vale menos de 12x MSRP en yenes (ej. RG ¥3.500 < $42.000)
+                                wk_msrp = int(wk.get("msrp_jpy") or 0)
+                                if store_slug == "mercadolibre_ar" and wk_msrp >= 2000 and ars_base < wk_msrp * 12.0:
+                                    is_valid = False
+                                    break
                                 matched_wl = (wck, wname, wgrade, wscale)
                                 break
                     if matched_wl:
@@ -304,6 +314,14 @@ class MarketIndexService:
                     else:
                         # Tier 3: normalizador determinístico Gunpla/Plamo (0 tokens IA)
                         ck, cname, grade, scale = canonicalize_title(item.title)
+                        # Piso mínimo anti-bootleg en ML AR para grados RG/MG/PG sin kit en Watchlist
+                        if store_slug == "mercadolibre_ar":
+                            if grade == "RG" and ars_base < 55000:
+                                is_valid = False
+                            elif grade == "MG" and ars_base < 85000:
+                                is_valid = False
+                            elif grade == "PG" and ars_base < 180000:
+                                is_valid = False
 
                 prev = existing_by_ext.get(ext_id)
                 price_changed = False

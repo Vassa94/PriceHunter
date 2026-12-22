@@ -303,7 +303,7 @@ class JDirectShoppingConnector(BaseConnector):
 
 
 class MandarakeConnector(BaseConnector):
-    """Scraper directo para Mandarake (order.mandarake.co.jp)."""
+    """Scraper directo para Mandarake (order.mandarake.co.jp) con warmup automático de sesión."""
 
     rate_limit_delay = 1.6
     default_cache_hours = 6.0
@@ -315,29 +315,48 @@ class MandarakeConnector(BaseConnector):
             if self.search_url_template
             else f"{self.base_url}/order/listPage/list?soldOut=1&keyword={quote_plus(query)}&lang=en"
         )
-        html = await self.fetch_text(client, url, headers={"Accept-Language": "en-US,en;q=0.9,ja;q=0.7"})
+        hdrs = {"Accept-Language": "en-US,en;q=0.9,ja;q=0.7"}
+        html = await self.fetch_text(client, url, headers=hdrs)
+        # Mandarake devuelve una pantalla splash (~9.8KB) en el 1er hit sin cookie de sesión; reintentar 1 vez con la cookie recibida
+        if len(html) < 25_000 and "detailPage/item" not in html and "mandarake" in html.lower():
+            html = await self.fetch_text(client, url, headers=hdrs)
         return self.parse_html(html, max_results=max_results)
 
     def parse_html(self, html: str, max_results: int = 12) -> list[RawListing]:
         soup = BeautifulSoup(html, "lxml")
         results: list[RawListing] = []
+        seen: set[str] = set()
         for card in soup.select(".entry .block, .thumlarge .block, div.block"):
-            link_el = card.select_one(".title a, a[href*='/order/detailPage/item']")
+            # Priorizar .title a (en el DOM aparece primero el <a> de la miniatura <img> sin texto)
+            link_el = card.select_one(".title a") or card.select_one("a[href*='/order/detailPage/item']")
             if not link_el:
                 continue
             title = link_el.get_text(" ", strip=True)
-            href = self.resolve_url(link_el.get("href", ""))
+            raw_href = str(link_el.get("href", ""))
+            item_code = str(card.get("data-itemidx") or "").strip()
+            if not item_code:
+                m_code = re.search(r"itemCode=(\d+)", raw_href)
+                item_code = m_code.group(1) if m_code else ""
+            href = (
+                f"{self.base_url}/order/detailPage/item?itemCode={item_code}&lang=en"
+                if item_code
+                else self.resolve_url(raw_href)
+            )
             price_el = card.select_one(".price p, .price")
             price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else "")
             if not title or not price:
                 continue
+            ext_id = item_code or make_external_id(self.slug, href, title)
+            if ext_id in seen:
+                continue
+            seen.add(ext_id)
             shop_el = card.select_one(".shop")
             shop_name = f"Mandarake {shop_el.get_text(strip=True)}" if shop_el else "Mandarake"
             img_el = card.select_one("img")
             sold_out = "sold out" in card.get_text(" ", strip=True).lower()
             results.append(
                 RawListing(
-                    external_id=make_external_id(self.slug, href, title),
+                    external_id=ext_id,
                     title=title,
                     url=href,
                     proxy_url=href,  # Mandarake envía directo internacionalmente

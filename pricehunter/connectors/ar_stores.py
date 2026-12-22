@@ -268,9 +268,30 @@ class MercadoLibreARConnector(BaseConnector):
                 seller_name = str(seller_obj or "Mercado Libre AR").strip()
                 seller_is_official = False
 
-            # Excluir "Compra Internacional" para reflejar solo stock real en Argentina
+            # Excluir "Compra Internacional" y bootlegs explícitos en Mercado Libre AR
             joined_flags = f"{title} {shipping_txt} {seller_name}".lower()
-            if "compra internacional" in joined_flags or "envio internacional" in joined_flags or "envío internacional" in joined_flags:
+            if (
+                "compra internacional" in joined_flags
+                or "envio internacional" in joined_flags
+                or "envío internacional" in joined_flags
+                or any(
+                    b in joined_flags
+                    for b in (
+                        "alternativo",
+                        "generico",
+                        "genérico",
+                        "imitacion",
+                        "imitación",
+                        "bootleg",
+                        "daban",
+                        "tipo bandai",
+                        "estilo bandai",
+                        "sin caja",
+                        "replica",
+                        "réplica",
+                    )
+                )
+            ):
                 continue
             if item.get("international_shipping") is True or item.get("is_international") is True:
                 continue
@@ -457,7 +478,10 @@ class MercadoLibreARConnector(BaseConnector):
             if _norm_ml_text(k) and _norm_ml_text(k) not in _ML_GENERIC_TOKENS and len(_norm_ml_text(k)) >= 3
         ]
 
-        other_grades = {"hg", "rg", "mg", "pg", "sd"} - ({grade} if grade in {"hg", "rg", "mg", "pg", "sd"} else set())
+        all_grades = {"hg", "rg", "mg", "pg", "sd", "eg", "fg", "fm", "mgsd", "mgex"}
+        other_grades = all_grades - ({grade} if grade in all_grades else set())
+        # Variantes fuertes que si están en el kit objetivo DEBEN coincidir (evita mezclar Ver. 2.0 con 1.0/EG, Rebuild con estándar, 04FF con Sazabi normal)
+        strict_variants = [v for v in ("2.0", "ver.ka", "ver ka", "rebuild", "04ff", "fukuoka", "narrative") if v in kit_low_norm]
 
         scored: list[tuple[int, float, RawListing]] = []
         for item in catalog:
@@ -499,15 +523,25 @@ class MercadoLibreARConnector(BaseConnector):
                 )
             )
 
-            # Excluir si el título pertenece explícitamente a otro grado distinto
-            if grade in {"hg", "rg", "mg", "pg", "sd"}:
-                if any(og in title_words for og in other_grades) and not has_grade:
+            # Excluir si el título pertenece explícitamente a otro grado distinto (incluye EG / FG / FM / SD)
+            if grade in all_grades:
+                has_other_grade = any(og in title_words for og in other_grades) or (
+                    grade != "eg" and ("entry grade" in title_norm)
+                ) or (grade != "fg" and ("first grade" in title_norm)) or (
+                    grade != "fm" and ("full mechanics" in title_norm)
+                )
+                if has_other_grade and not has_grade:
+                    continue
+
+            # Si el kit pide una variante fuerte (ej. "2.0" en RX-78-2 Ver. 2.0), exigir que figure o que sea match por JAN
+            jan_match = bool(jan_code and (jan_code in f"{raw_title} {item.url} {item.external_id}" or (bandai_short_sku and bandai_short_sku in f"{raw_title} {item.url} {item.external_id}")))
+            if strict_variants and not jan_match:
+                if not any(v in title_norm or v.replace(".", " ") in title_norm for v in strict_variants):
                     continue
 
             matched = False
             score = 0
-            hay_jan = f"{raw_title} {item.url} {item.external_id}"
-            if jan_code and (jan_code in hay_jan or (bandai_short_sku and bandai_short_sku in hay_jan)):
+            if jan_match:
                 matched = True
                 score += 15
             elif subject_tokens and all(

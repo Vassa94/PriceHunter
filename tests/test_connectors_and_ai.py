@@ -757,3 +757,105 @@ async def test_jan_code_greek_nu_hinu_guard_and_amazon_official_filter():
             await amz.search(client, "RG Gundam Epyon")
     assert route.call_count == 1
     assert "emi=AN1VRQENFRJN5" in str(route.calls[0].request.url)
+
+
+async def test_mandarake_dom_fix_eg_rx78_isolation_and_ml_bootleg_floor(tmp_path: Path):
+    import httpx
+    import respx
+    from pricehunter.connectors.jp_stores import MandarakeConnector
+    from pricehunter.services.market_index import MarketIndexService
+
+    # 1. Mandarake: 1ra respuesta splash 9.8KB sin cookie -> reintenta y parsea .title a (ignorando <div class="pic"><a><img></a></div>)
+    splash_html = "<html><title>MANDARAKE</title><body>MANDARAKE splash</body></html>"
+    real_html = """
+    <div class="thumlarge">
+      <div class="block" data-itemidx="1255685677">
+        <div class="basic"><p class="shop">Kokura</p></div>
+        <div class="pic"><div class="thum"><a href="/order/detailPage/item?itemCode=1255685677&lang=en"><img src="https://img.mandarake.co.jp/x.jpg"/></a></div></div>
+        <div class="title"><p><a href="/order/detailPage/item?itemCode=1255685677&lang=en">Bandai RG 1/144 RX-93 Nu Gundam</a></p></div>
+        <div class="price"><p>4,500 yen</p></div>
+      </div>
+    </div>
+    """
+    mc = MandarakeConnector(
+        {
+            "slug": "mandarake",
+            "name": "Mandarake",
+            "region": "JP",
+            "currency": "JPY",
+            "base_url": "https://order.mandarake.co.jp",
+            "config_json": "{}",
+        }
+    )
+    mc.rate_limit_delay = 0.0
+    with respx.mock(assert_all_called=False) as mock:
+        r_m = mock.get(url__regex=r"https://order\.mandarake\.co\.jp/.*").mock(
+            side_effect=[httpx.Response(200, text=splash_html), httpx.Response(200, text=real_html)]
+        )
+        async with httpx.AsyncClient() as cl:
+            items = await mc.search(cl, "RG 1/144 Gundam")
+    assert r_m.call_count == 2
+    assert len(items) == 1
+    assert items[0].external_id == "1255685677"
+    assert items[0].price_original == 4500.0
+    assert items[0].seller_name == "Mandarake Kokura"
+
+    # 2. EG 1/144 RX-78-2 ($40k) y RG RX-78-2 viejo NO se mezclan con RG 1/144 RX-78-2 Ver. 2.0
+    kit_v2 = {
+        "name": "RG 1/144 RX-78-2 Gundam Ver. 2.0",
+        "grade": "RG",
+        "msrp_jpy": 3500,
+        "required_keywords": ["rx-78-2", "2.0", "rg"],
+    }
+    eg_rx = RawListing(
+        external_id="eg1",
+        title="EG 1/144 RX-78-2 Gundam Entry Grade",
+        url="https://gunpla.com.ar/eg-rx78",
+        price_original=40000,
+        currency="ARS",
+    )
+    rg_old = RawListing(
+        external_id="rg1",
+        title="RG 1/144 RX-78-2 Gundam Bandai",
+        url="https://gunpla.com.ar/rg-rx78",
+        price_original=95000,
+        currency="ARS",
+    )
+    rg_v2 = RawListing(
+        external_id="rg2",
+        title="RG 1/144 RX-78-2 Gundam Ver. 2.0 Bandai",
+        url="https://gunpla.com.ar/rg-rx78-v2",
+        price_original=140000,
+        currency="ARS",
+    )
+    hits_v2 = MercadoLibreARConnector.match_catalog_for_kit([eg_rx, rg_old, rg_v2], kit_v2, query_ar="RX-78-2 Ver 2.0")
+    assert [h.external_id for h in hits_v2] == ["rg2"]
+
+    # 3. En MarketIndexService, un RG Ver. 2.0 sospechoso a $44.989 en ML AR queda filtrado por piso anti-bootleg
+    db = Database(tmp_path / "bootleg_floor.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        conn.execute("UPDATE stores SET enabled = 1 WHERE slug IN ('mercadolibre_ar', 'gunpla_ar')")
+        ml_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'mercadolibre_ar'").fetchone())
+        gp_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+    mkt = MarketIndexService(db)
+    mkt.ingest_store_items(gp_store, [eg_rx, rg_v2])
+    mkt.ingest_store_items(
+        ml_store,
+        [
+            RawListing(
+                external_id="MLA_FAKE",
+                title="RG 1/144 RX-78-2 Gundam Ver. 2.0",
+                url="https://ml/fake",
+                price_original=44989,
+                currency="ARS",
+            )
+        ],
+    )
+    grouped = mkt.list_grouped(q="rx-78-2")
+    by_key = {g["canonical_key"]: g for g in grouped["items"]}
+    assert "rg|rx-78-2|ver20" in by_key
+    assert "eg|rx-78-2" in by_key
+    # El precio en rg|rx-78-2|ver20 es $140.000 (Gunpla AR), NO el EG de $40k ni el bootleg de ML de $44.989
+    assert by_key["rg|rx-78-2|ver20"]["best_ar"]["price_ars_base"] == 140000.0
+    assert by_key["eg|rx-78-2"]["best_ar"]["price_ars_base"] == 40000.0

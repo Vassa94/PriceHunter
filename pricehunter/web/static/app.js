@@ -2539,15 +2539,35 @@ document.addEventListener("DOMContentLoaded", async () => {
       const f = document.getElementById("landed-settings-form");
       if (!f) return;
       f.elements.namedItem("fx_mode").value = "mep";
-      f.elements.namedItem("payment_spread_pct").value = "5";
+      f.elements.namedItem("payment_spread_pct").value = "4";
       f.elements.namedItem("shipping_mode").value = "consolidated";
       f.elements.namedItem("ship_cons_small").value = "16";
       f.elements.namedItem("ship_cons_medium").value = "22";
       f.elements.namedItem("ship_cons_large").value = "32";
       f.elements.namedItem("ship_cons_xl").value = "48";
+      f.elements.namedItem("customs_regime").value = "puerta_a_puerta";
       f.elements.namedItem("customs_handling_ars").value = "4500";
       setFormDirty("landed-settings-form", true);
-      toast("Preset Consolidado (2-3 cajas + MEP) cargado. Tocá 'Guardar parámetros' para recalcular el Radar.");
+      toast("Preset EMS Consolidado (MEP + 4% · Correo AR) cargado. Tocá 'Guardar parámetros' para recalcular.");
+    });
+  }
+
+  const upsPresetBtn = document.getElementById("btn-landed-preset-ups");
+  if (upsPresetBtn) {
+    upsPresetBtn.addEventListener("click", () => {
+      const f = document.getElementById("landed-settings-form");
+      if (!f) return;
+      f.elements.namedItem("fx_mode").value = "mep";
+      f.elements.namedItem("payment_spread_pct").value = "4";
+      f.elements.namedItem("shipping_mode").value = "consolidated";
+      f.elements.namedItem("ship_cons_small").value = "18";
+      f.elements.namedItem("ship_cons_medium").value = "25";
+      f.elements.namedItem("ship_cons_large").value = "36";
+      f.elements.namedItem("ship_cons_xl").value = "52";
+      f.elements.namedItem("customs_regime").value = "courier_privado";
+      f.elements.namedItem("customs_handling_ars").value = "18000";
+      setFormDirty("landed-settings-form", true);
+      toast("Preset UPS-D Courier Privado (MEP + 4% · 21% IVA · gestión $18k) cargado. Tocá 'Guardar parámetros' para recalcular.");
     });
   }
 
