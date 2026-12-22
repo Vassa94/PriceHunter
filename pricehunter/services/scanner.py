@@ -123,6 +123,83 @@ class ScanService:
     def _save_store_catalog_cache(self, store_id: int, payload: dict[str, Any]) -> None:
         self.db.set_setting(f"store_catalog_cache_{int(store_id)}", payload)
 
+    @staticmethod
+    def _norm_punctual_key(query: str) -> str:
+        return " ".join(str(query or "").strip().lower().split())
+
+    def _is_punctual_query_cached(self, cached_meta: dict[str, Any], query: str, ttl_hours: float) -> bool:
+        key = self._norm_punctual_key(query)
+        if not key:
+            return False
+        checked = cached_meta.get("punctual_checked")
+        if not isinstance(checked, dict):
+            return False
+        ts_raw = str(checked.get(key) or "").strip()
+        if not ts_raw:
+            return False
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            age_h = (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
+            return age_h < max(0.5, float(ttl_hours))
+        except Exception:
+            return False
+
+    def _merge_punctual_into_store_cache(
+        self,
+        store_id: int,
+        query: str,
+        items: list[RawListing],
+    ) -> None:
+        """Guarda los resultados (y también las búsquedas vacías) de una desambiguación en la caché global de la tienda."""
+        cached = self._load_store_catalog_cache(store_id)
+        existing_raw = cached.get("items") if isinstance(cached.get("items"), list) else []
+        by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for entry in existing_raw:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("external_id") or "")
+            if not eid:
+                continue
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = entry
+
+        for it in items:
+            dumped = it.model_dump()
+            eid = str(dumped.get("external_id") or "")
+            if not eid:
+                continue
+            if eid not in by_id:
+                order.append(eid)
+            by_id[eid] = dumped
+
+        merged_items = [by_id[eid] for eid in order]
+        checked = dict(cached.get("punctual_checked") or {})
+        key = self._norm_punctual_key(query)
+        if key:
+            checked[key] = utcnow_iso()
+            # Mantener acotado el diccionario de consultas puntuales recientes
+            if len(checked) > 60:
+                sorted_keys = sorted(checked.items(), key=lambda kv: str(kv[1]), reverse=True)[:60]
+                checked = dict(sorted_keys)
+
+        updated = dict(cached)
+        updated.setdefault("fetched_at", utcnow_iso())
+        updated.setdefault("mode", "global_sweep")
+        updated["items"] = merged_items
+        updated["items_count"] = len(merged_items)
+        updated["in_stock_count"] = sum(1 for x in merged_items if x.get("in_stock", True))
+        updated["punctual_checked"] = checked
+        self._save_store_catalog_cache(store_id, updated)
+
+    def _mark_store_cooldown(self, store_id: int, hours: float = 2.0) -> None:
+        cached = self._load_store_catalog_cache(store_id)
+        updated = dict(cached) if cached else {}
+        updated["blocked_until"] = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+        updated.setdefault("items", [])
+        self._save_store_catalog_cache(store_id, updated)
+
     async def get_or_refresh_store_catalog(
         self,
         client: httpx.AsyncClient,
@@ -383,9 +460,13 @@ class ScanService:
                             timeout=per_store_timeout,
                         )
                         self._mark_store_status(store["id"], "ok", "")
+                        if store["adapter"] != "mercadolibre_ar" and connector.is_global_sweep_enabled():
+                            self._merge_punctual_into_store_cache(int(store["id"]), query, raw_listings)
                         return store, raw_listings, None, True
                     except ConnectorBlockedError as exc:
                         self._mark_store_status(store["id"], "blocked", str(exc))
+                        if store["adapter"] != "mercadolibre_ar":
+                            self._mark_store_cooldown(int(store["id"]))
                         return store, [], f"[{store['slug']}] Bloqueo temporal/anti-bot: {exc}", True
                     except Exception as exc:
                         clean_err = str(exc).split("\n")[0][:140]
@@ -493,7 +574,7 @@ class ScanService:
                                 query_ar=queries_ar[0] if queries_ar else "",
                                 max_results=10,
                             )
-                            # Consulta puntual SOLO en escaneo individual de 1 kit cuando el barrido parcial no lo trajo
+                            # Consulta puntual SOLO en escaneo individual de 1 kit cuando el barrido parcial no lo trajo ni fue ya consultado
                             if (
                                 not matched
                                 and kit_id is not None
@@ -507,8 +588,13 @@ class ScanService:
                                     query = queries_en[0]
                                 else:
                                     query = queries_jp[0]
-                                tasks.append(_fetch_store(client, store, query))
-                                continue
+                                conn_chk = get_connector(store, proxy_name=proxy_name)
+                                cached_meta = self._load_store_catalog_cache(s_id)
+                                if force_refresh or not self._is_punctual_query_cached(
+                                    cached_meta, query, conn_chk.get_cache_hours()
+                                ):
+                                    tasks.append(_fetch_store(client, store, query))
+                                    continue
 
                             swept_results.append((store, matched, None, s_id in complete_catalog_stores))
                             continue
@@ -801,39 +887,49 @@ class ScanService:
                 # Sin caché de ML todavía -> no gastar créditos en búsqueda libre
                 return store, [], None
 
-            if connector.is_global_sweep_enabled():
-                cat_items, cat_err, _, _ = await self.get_or_refresh_store_catalog(client, store, proxy_name)
-                cached_meta = self._load_store_catalog_cache(s_id)
-                is_complete = bool(cached_meta.get("is_complete", bool(connector.get_catalog_url())))
-                is_blocked = bool(cached_meta.get("blocked_until")) or bool(cat_err and "anti-bot" in cat_err.lower())
-
-                if cat_items:
-                    cache_stores_used += 1
-                    local_hits = MercadoLibreARConnector.match_catalog_for_kit(
-                        cat_items, virtual, query_ar=plan.query_ar, max_results=8
-                    )
-                    if local_hits or is_complete or is_blocked or not punctual_fallback:
-                        if not local_hits and not is_complete and not is_blocked:
-                            missing_punctual_stores += 1
-                        return store, local_hits, None
-                elif is_blocked or not punctual_fallback:
-                    if not is_blocked and not is_complete:
-                        missing_punctual_stores += 1
-                    return store, [], cat_err
-
-            # Consulta puntual solo cuando global_sweep está desactivado o el usuario pidió desambiguación en vivo
             if store["region"] == "AR":
                 store_q = plan.query_ar
             elif store["adapter"] in english_jp_adapters:
                 store_q = plan.query_en
             else:
                 store_q = plan.query_jp
+
+            if connector.is_global_sweep_enabled():
+                cat_items, cat_err, _, _ = await self.get_or_refresh_store_catalog(client, store, proxy_name)
+                cached_meta = self._load_store_catalog_cache(s_id)
+                is_complete = bool(cached_meta.get("is_complete", bool(connector.get_catalog_url())))
+                is_blocked = bool(cached_meta.get("blocked_until")) or bool(cat_err and "anti-bot" in cat_err.lower())
+                already_checked = self._is_punctual_query_cached(cached_meta, store_q, connector.get_cache_hours())
+
+                if cat_items:
+                    cache_stores_used += 1
+                    local_hits = MercadoLibreARConnector.match_catalog_for_kit(
+                        cat_items, virtual, query_ar=plan.query_ar, max_results=8
+                    )
+                    if local_hits or is_complete or is_blocked or already_checked or not punctual_fallback:
+                        if not local_hits and not is_complete and not is_blocked and not already_checked:
+                            missing_punctual_stores += 1
+                        return store, local_hits, None
+                elif is_blocked or already_checked or not punctual_fallback:
+                    if not is_blocked and not is_complete and not already_checked:
+                        missing_punctual_stores += 1
+                    return store, [], cat_err
+
+            # Consulta puntual solo cuando global_sweep está desactivado o el usuario pidió desambiguación en vivo
             per_store_timeout = 55.0 if connector.config.get("apify_token") else 25.0 if connector.config.get("serpapi_key") else 14.0
             async with sem:
                 try:
                     punctual_queries_made += 1
                     items = await asyncio.wait_for(connector.search(client, store_q, max_results=8), timeout=per_store_timeout)
+                    self._mark_store_status(s_id, "ok", "")
+                    if store["adapter"] != "mercadolibre_ar" and connector.is_global_sweep_enabled():
+                        self._merge_punctual_into_store_cache(s_id, store_q, items)
                     return store, items, None
+                except ConnectorBlockedError as exc:
+                    self._mark_store_status(s_id, "blocked", str(exc))
+                    if store["adapter"] != "mercadolibre_ar":
+                        self._mark_store_cooldown(s_id)
+                    return store, [], f"[{store['slug']}] {exc}"
                 except Exception as exc:
                     return store, [], f"[{store['slug']}] {exc}"
 

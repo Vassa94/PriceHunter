@@ -825,6 +825,27 @@ async def test_global_sweep_default_bilingual_matching_cooldown_and_punctual_dis
             assert r_punctual.call_count == 1
             assert len(d_punctual["results"]) == 1
             assert d_punctual["results"][0]["external_id"] == "B0GURREN"
+
+            # Re-buscar el mismo kit ahora sale DIRECTO del caché global fusionado (0 HTTP extra!)
+            d_cached_after = await scanner.discover_query("PLAIOBOT Gurren Lagann", punctual_fallback=False)
+            assert d_cached_after["punctual_queries_made"] == 0
+            assert r_punctual.call_count == 1
+            assert len(d_cached_after["results"]) == 1
+            assert d_cached_after["results"][0]["external_id"] == "B0GURREN"
+
+            # Si una desambiguación puntual devuelve 0 resultados, también se cachea para no reconsultar
+            r_empty = mock.get(url__regex=r"https://www\.amazon\.co\.jp/.*").mock(
+                return_value=httpx.Response(200, text="<html></html>")
+            )
+            calls_before_cal = r_empty.call_count
+            d_cal1 = await scanner.discover_query("HG 1/144 Gundam Calibarn", punctual_fallback=True)
+            assert d_cal1["punctual_queries_made"] == 1
+            assert r_empty.call_count == calls_before_cal + 1
+
+            d_cal2 = await scanner.discover_query("HG 1/144 Gundam Calibarn", punctual_fallback=True)
+            assert d_cal2["punctual_queries_made"] == 0
+            assert d_cal2["can_punctual_disambiguate"] is False
+            assert r_empty.call_count == calls_before_cal + 1
         finally:
             AmazonJPConnector.rate_limit_delay = prev_delay
 
