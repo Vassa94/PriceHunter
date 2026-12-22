@@ -16,10 +16,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-20" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-21" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-20" defer></script>
+  <script src="/static/app.js?v={{ version }}-21" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -69,6 +69,7 @@
         </svg>
         <span>Watchlist</span>
       </button>
+      <button type="button" class="tab" data-tab="market" role="tab" aria-selected="false" aria-controls="tab-market"><i data-lucide="database" class="ic" aria-hidden="true"></i><span>Mercado Global</span></button>
       <button type="button" class="tab" data-tab="stores" role="tab" aria-selected="false" aria-controls="tab-stores"><i data-lucide="store" class="ic" aria-hidden="true"></i><span>Tiendas (JP / AR)</span></button>
       <button type="button" class="tab" data-tab="calculator" role="tab" aria-selected="false" aria-controls="tab-calculator"><i data-lucide="calculator" class="ic" aria-hidden="true"></i><span>Calculadora Landed</span></button>
       <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false" aria-controls="tab-settings"><i data-lucide="settings" class="ic" aria-hidden="true"></i><span>Configuración e IA</span></button>
@@ -187,6 +188,59 @@
         <div id="watchlist-empty" class="empty-state hidden">
           <p>Ningún kit coincide con el filtro actual.</p>
           <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-watchlist">Ver todos los kits</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2B: MERCADO GLOBAL (BD HISTÓRICA UNIFICADA) -->
+    <section id="tab-market" class="tab-panel" role="tabpanel">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Base Global de Mercado (Deduplicada)</h2>
+            <div id="market-summary" class="kit-meta">Cargando catálogo histórico...</div>
+          </div>
+          <button type="button" id="btn-market-backfill" class="btn btn-sm"><i data-lucide="refresh-cw" class="ic" aria-hidden="true"></i><span>Sincronizar desde caché</span></button>
+        </div>
+
+        <div class="toolbar toolbar-spaced">
+          <div class="chips-scroll">
+            <div id="market-chips" class="chip-group" role="group" aria-label="Filtrar mercado global">
+              <button type="button" class="chip active" data-filter="all" aria-pressed="true">Todos</button>
+              <button type="button" class="chip" data-filter="drops" aria-pressed="false">Bajaron de precio</button>
+              <button type="button" class="chip" data-filter="AR" aria-pressed="false">Argentina</button>
+              <button type="button" class="chip" data-filter="JP" aria-pressed="false">Japón</button>
+              <button type="button" class="chip" data-filter="grade:RG" aria-pressed="false">RG</button>
+              <button type="button" class="chip" data-filter="grade:HG" aria-pressed="false">HG</button>
+              <button type="button" class="chip" data-filter="grade:MG" aria-pressed="false">MG</button>
+            </div>
+          </div>
+          <div class="sub-filter-row">
+            <input type="search" id="market-search" class="table-filter-input" placeholder="Buscar modelo en toda la BD..." aria-label="Buscar en mercado global" />
+            <label class="toggle-inline">
+              <input type="checkbox" id="market-only-stock" checked />
+              <span>Solo en stock</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Modelo (Unificado)</th>
+                <th>Grado</th>
+                <th class="r">Mejor AR (Base)</th>
+                <th class="r">Mejor JP (Base)</th>
+                <th>Cobertura</th>
+                <th class="r">Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="market-tbody"></tbody>
+          </table>
+        </div>
+        <div id="market-empty" class="empty-state hidden">
+          <p>No hay modelos en la base global para este filtro. Tocá <strong>Sincronizar desde caché</strong> o ejecutá un escaneo.</p>
         </div>
       </div>
     </section>

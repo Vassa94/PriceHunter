@@ -630,6 +630,19 @@ class AIClassifier:
                     utcnow_iso(),
                 ),
             )
+        # Re-vincular inmediatamente en el índice global de mercado para fusionar publicaciones ambiguas
+        try:
+            from pricehunter.services.market_index import MarketIndexService
+
+            MarketIndexService(self.db).relink_identity(
+                store_slug,
+                listing.external_id,
+                identified_name=clean_name,
+                identified_grade=clean_grade,
+                is_valid=not is_definitive_reject,
+            )
+        except Exception:
+            pass
 
     @staticmethod
     def evaluate_from_identity(

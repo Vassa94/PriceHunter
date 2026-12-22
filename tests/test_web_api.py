@@ -943,3 +943,157 @@ async def test_woocommerce_path_pagination_and_dynamic_next_link():
         "RG 1/144 Gundam Epyon",
         "RG 1/144 MSN-04 Sazabi",
     ]
+
+
+def test_market_index_canonical_dedup_relink_and_delta_history(tmp_path: Path):
+    from pricehunter.db.database import Database
+    from pricehunter.db.models import RawListing
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.market_index import MarketIndexService, canonicalize_title
+
+    # 1. Mismos kits nombrados distinto -> misma clave canónica
+    k1, _, _, _ = canonicalize_title("Bandai RG 1/144 OZ-13MS Gundam Epyon Original")
+    k2, _, _, _ = canonicalize_title("Gundam Epyon RG #38 1/144 Model Kit (2655094)")
+    assert k1 == k2 == "rg|epyon"
+
+    s1, _, _, _ = canonicalize_title("RG 1/144 MSN-04 Sazabi Bandai Spirits")
+    s2, _, _, _ = canonicalize_title("1/144 RG Sazabi Nuevo")
+    s_ff, _, _, _ = canonicalize_title("RG 1/144 MSN-04FF Sazabi (Fukuoka Side-F)")
+    assert s1 == s2 == "rg|sazabi"
+    assert s_ff != s1 and "msn-04ff" in s_ff
+
+    a1, _, _, _ = canonicalize_title("HG 1/144 XVX-016 Gundam Aerial (The Witch from Mercury)")
+    a2, _, _, _ = canonicalize_title("Bandai HG Gundam Aerial 1/144")
+    a_reb, _, _, _ = canonicalize_title("HG 1/144 Gundam Aerial Rebuild")
+    assert a1 == a2 == "hg|aerial"
+    assert a_reb != a1 and "rebuild" in a_reb
+
+    t1, _, _, _ = canonicalize_title("RG 1/144 Tallgeese EW")
+    t2, _, _, _ = canonicalize_title("Bandai RG Tallgeese Endless Waltz 1/144")
+    t3, _, _, _ = canonicalize_title("RG 1/144 Tallgeese III")
+    assert t1 == t2 == "rg|ew|tallgeese"
+    assert t3 != t1
+
+    # Grados distintos nunca se mezclan
+    assert canonicalize_title("RG 1/144 Gundam Epyon")[0] != canonicalize_title("MG 1/100 Gundam Epyon")[0]
+
+    # 2. Ingesta multi-tienda + delta-snapshots + auto-fusión al identificar una publi ambigua con Visión
+    with _make_client(tmp_path) as client:
+        app_db = client.app.state.db
+        mkt = MarketIndexService(app_db)
+        with app_db.connect() as conn:
+            conn.execute("UPDATE stores SET enabled = 1 WHERE slug IN ('gemu_ar', 'gunpla_ar', 'mercadolibre_ar')")
+            gemu = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gemu_ar'").fetchone())
+            gunpla = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+            ml = dict(conn.execute("SELECT * FROM stores WHERE slug = 'mercadolibre_ar'").fetchone())
+
+        r_gemu = mkt.ingest_store_items(
+            gemu,
+            [
+                RawListing(
+                    external_id="g1",
+                    title="Bandai RG 1/144 Gundam Epyon Original",
+                    url="https://gemu.com.ar/epyon",
+                    price_original=160000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+                RawListing(
+                    external_id="g_decal",
+                    title="Water Slide Decal RG Epyon",
+                    url="https://gemu.com.ar/decal",
+                    price_original=12000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+            ],
+        )
+        assert r_gemu["upserted"] == 2 and r_gemu["snapshots"] == 2
+
+        # Misma corrida al mismo precio -> 0 snapshots duplicados (delta storage)
+        r_gemu_same = mkt.ingest_store_items(
+            gemu,
+            [
+                RawListing(
+                    external_id="g1",
+                    title="Bandai RG 1/144 Gundam Epyon Original",
+                    url="https://gemu.com.ar/epyon",
+                    price_original=160000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+            ],
+        )
+        assert r_gemu_same["snapshots"] == 0
+
+        # Baja de precio en Gemu ($160k -> $136k, -15%) -> genera 1 snapshot nuevo y guarda prev_price_ars
+        r_gemu_drop = mkt.ingest_store_items(
+            gemu,
+            [
+                RawListing(
+                    external_id="g1",
+                    title="Bandai RG 1/144 Gundam Epyon Original",
+                    url="https://gemu.com.ar/epyon",
+                    price_original=136000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+            ],
+        )
+        assert r_gemu_drop["snapshots"] == 1
+
+        # Gunpla AR lo nombra distinto ("Gundam Epyon RG #38") -> se agrupa en el MISMO modelo canónico
+        mkt.ingest_store_items(
+            gunpla,
+            [
+                RawListing(
+                    external_id="gp1",
+                    title="Gundam Epyon RG #38 1/144",
+                    url="https://gunpla.com.ar/epyon",
+                    price_original=145000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+            ],
+        )
+
+        # ML tiene una publicación ambigua sin grado -> inicialmente queda en otra clave, pero relink_identity la FUSIONA
+        mkt.ingest_store_items(
+            ml,
+            [
+                RawListing(
+                    external_id="MLA_EPY",
+                    title="Figura Gundam Mobile Suit - Gundam Epyon (2655094) - Bandai",
+                    url="https://ml/MLA_EPY",
+                    price_original=210000,
+                    currency="ARS",
+                    in_stock=True,
+                ),
+            ],
+        )
+        relinked = mkt.relink_identity(
+            "mercadolibre_ar",
+            "MLA_EPY",
+            identified_name="RG 1/144 Gundam Epyon",
+            identified_grade="RG",
+            is_valid=True,
+        )
+        assert relinked == 1
+
+        # Verificar API /api/market: los 3 locales (Gemu, Gunpla AR, ML) aparecen UNIFICADOS en 1 solo modelo (y el decal filtrado)
+        res_mkt = client.get("/api/market", params={"q": "epyon"})
+        assert res_mkt.status_code == 200
+        body = res_mkt.json()
+        assert body["filtered_models"] == 1
+        epyon_group = body["items"][0]
+        assert epyon_group["canonical_key"] == "rg|epyon"
+        assert epyon_group["stores_count"] == 3
+        assert epyon_group["best_ar"]["price_ars_base"] == 136000.0
+        assert epyon_group["best_drop_pct"] == 15.0
+
+        # Verificar historial delta en /api/market/history
+        res_h = client.get("/api/market/history", params={"key": "rg|epyon"})
+        assert res_h.status_code == 200
+        hdata = res_h.json()
+        assert len(hdata["offers"]) == 3
+        assert len(hdata["history"]) == 4  # 2 de Gemu (alta + baja), 1 de Gunpla, 1 de ML

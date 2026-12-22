@@ -183,6 +183,7 @@ function switchTab(tabName) {
   });
   if (tabName === "radar") loadOverview();
   if (tabName === "watchlist") loadKits();
+  if (tabName === "market") loadMarket();
   if (tabName === "stores") loadStores();
   if (tabName === "calculator") {
     loadSettingsForms();
@@ -931,6 +932,178 @@ window.openKitHistory = async (kitId) => {
         },
       },
     });
+  }
+};
+
+// --- Mercado Global (BD Histórica Unificada) ---
+let marketActiveChip = "all";
+let cachedMarketItems = [];
+
+async function loadMarket() {
+  const tbody = document.getElementById("market-tbody");
+  const emptyBox = document.getElementById("market-empty");
+  const sumEl = document.getElementById("market-summary");
+  if (!tbody) return;
+
+  const q = (document.getElementById("market-search")?.value || "").trim();
+  const onlyStock = document.getElementById("market-only-stock")?.checked !== false;
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  params.set("only_in_stock", onlyStock ? "true" : "false");
+  if (marketActiveChip === "drops") params.set("only_drops", "true");
+  else if (marketActiveChip === "AR" || marketActiveChip === "JP") params.set("region", marketActiveChip);
+  else if (marketActiveChip.startsWith("grade:")) params.set("grade", marketActiveChip.slice(6));
+
+  try {
+    const data = await api(`/api/market?${params.toString()}`);
+    cachedMarketItems = data.items || [];
+    if (sumEl) {
+      sumEl.textContent = `${data.total_models} modelos únicos · ${data.total_offers} publicaciones · ${data.drops_count} bajadas detectadas`;
+    }
+    if (!cachedMarketItems.length) {
+      tbody.innerHTML = "";
+      if (emptyBox) emptyBox.classList.remove("hidden");
+      return;
+    }
+    if (emptyBox) emptyBox.classList.add("hidden");
+
+    tbody.innerHTML = cachedMarketItems
+      .map((m) => {
+        const arCell = m.best_ar
+          ? `<div class="num"><strong>${fmtARSCompact(m.best_ar.price_ars_base)}</strong>${m.best_ar.drop_pct ? ` <span class="badge badge-import">-${m.best_ar.drop_pct}%</span>` : ""}</div>
+             <div class="kit-meta">${escapeHtml(shortStoreName(m.best_ar.store_name))}</div>`
+          : `<span class="muted">—</span>`;
+        const jpCell = m.best_jp
+          ? `<div class="num"><strong>${fmtARSCompact(m.best_jp.price_ars_base)}</strong></div>
+             <div class="kit-meta">${fmtOrig(m.best_jp.price_original, m.best_jp.currency)} · ${escapeHtml(shortStoreName(m.best_jp.store_name))}</div>`
+          : `<span class="muted">—</span>`;
+        const wlTag = m.watchlist_kit_id
+          ? `<span class="badge badge-local" style="margin-left:6px;">En Watchlist</span>`
+          : "";
+        const safeKey = escapeHtml(m.canonical_key);
+        const encKey = encodeURIComponent(m.canonical_key);
+        return `<tr>
+          <td>
+            <div class="kit-title">${escapeHtml(m.name)}${wlTag}</div>
+            <div class="kit-meta">Clave: <code>${safeKey}</code> · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
+          </td>
+          <td><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
+          <td class="r">${arCell}</td>
+          <td class="r">${jpCell}</td>
+          <td><span class="badge badge-muted">${m.stores_count} ${m.stores_count === 1 ? "tienda" : "tiendas"}</span> <span class="kit-meta">(${m.in_stock_count} stock)</span></td>
+          <td class="r">
+            <div class="row-actions">
+              <button type="button" class="btn btn-sm" onclick="openMarketHistory(decodeURIComponent('${encKey}'))"><i data-lucide="line-chart" class="ic" aria-hidden="true"></i><span>Historial</span></button>
+              ${
+                m.watchlist_kit_id
+                  ? `<button type="button" class="btn btn-ghost btn-sm" onclick="openKitHistory(${m.watchlist_kit_id})">Ver kit</button>`
+                  : `<button type="button" class="btn btn-primary btn-sm" onclick="addMarketModelToWatchlist(decodeURIComponent('${encKey}'))">+ Watchlist</button>`
+              }
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join("");
+    refreshIcons();
+  } catch (err) {
+    toast(`Error cargando mercado global: ${err.message}`);
+  }
+}
+
+window.openMarketHistory = async (canonicalKey) => {
+  const data = await api(`/api/market/history?key=${encodeURIComponent(canonicalKey)}`);
+  const modal = document.getElementById("modal-history");
+  document.getElementById("kit-detail-title").innerHTML = `${escapeHtml(data.name)} <span class="badge badge-muted" style="margin-left:6px;">${escapeHtml(data.grade)} · BD Global</span>`;
+
+  const tbody = document.getElementById("kit-listings-tbody");
+  tbody.innerHTML = (data.offers || []).length
+    ? data.offers
+        .map(
+          (o) => `<tr data-listing-id="${o.id}" data-store-name="${escapeHtml(o.store_name)}" data-region="${escapeHtml(o.store_region || "")}">
+            <td><strong>${escapeHtml(shortStoreName(o.store_name))}</strong><div class="muted">${escapeHtml(o.seller_name || o.store_region)}</div></td>
+            <td>${escapeHtml(o.title)}</td>
+            <td class="r num">${fmtOrig(o.price_original, o.currency)}</td>
+            <td class="r num"><strong>${fmtARSCompact(o.price_ars_base)}</strong></td>
+            <td class="r num">${o.prev_price_ars ? `<span class="muted">Ant: ${fmtARSCompact(o.prev_price_ars)}</span>` : "—"}</td>
+            <td><span class="badge ${o.in_stock ? "badge-import" : "badge-err"}">${o.in_stock ? "En stock" : "Sin stock"}</span><div class="muted">${escapeHtml(fmtRelativeTime(o.last_seen_at))}</div></td>
+            <td class="r">
+              <a class="link" href="${escapeHtml(o.url)}" target="_blank" rel="noopener">Original ↗</a>
+              ${o.proxy_url && o.proxy_url !== o.url ? ` · <a class="link" href="${escapeHtml(o.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
+            </td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="7" class="muted">Sin ofertas registradas todavía.</td></tr>`;
+
+  modal.showModal();
+
+  const ctx = document.getElementById("kit-history-chart");
+  if (historyChart) historyChart.destroy();
+  const hist = data.history || [];
+  if (window.Chart && hist.length) {
+    const labels = [...new Set(hist.map((s) => fmtLocalTime(s.captured_at)))];
+    const buildSeries = (region) =>
+      labels.map((lbl) => {
+        const pts = hist.filter((s) => fmtLocalTime(s.captured_at) === lbl && s.store_region === region);
+        return pts.length ? Math.min(...pts.map((x) => x.price_ars_base)) : null;
+      });
+    const cs = getComputedStyle(document.documentElement);
+    const txt = cs.getPropertyValue("--text").trim() || "#e6edf7";
+    const mut = cs.getPropertyValue("--muted").trim() || "#93a4be";
+    const grd = cs.getPropertyValue("--border-subtle").trim() || "#263450";
+    historyChart = new Chart(ctx, {
+      type: "line",
+      data: {
+        labels,
+        datasets: [
+          { label: "Mejor Local AR (Base ARS)", data: buildSeries("AR"), borderColor: "#38bdf8", pointRadius: 5, tension: 0.2, spanGaps: true },
+          { label: "Mejor Japón (Base ARS)", data: buildSeries("JP"), borderColor: "#22c55e", borderDash: [4, 4], pointRadius: 4, tension: 0.2, spanGaps: true },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: txt } } },
+        scales: {
+          x: { ticks: { color: mut }, grid: { color: grd } },
+          y: { ticks: { color: mut }, grid: { color: grd } },
+        },
+      },
+    });
+  }
+};
+
+window.addMarketModelToWatchlist = async (canonicalKey) => {
+  const m = cachedMarketItems.find((x) => x.canonical_key === canonicalKey);
+  if (!m) return;
+  toast(`Preparando "${m.name}" para tu Watchlist...`);
+  try {
+    const opt = await api("/api/ai/optimize-query", { method: "POST", body: JSON.stringify({ query: m.name }) });
+    const p = opt.plan || {};
+    const res = await api("/api/kits", {
+      method: "POST",
+      body: JSON.stringify({
+        name: p.official_name || m.name,
+        grade: p.grade || (["HG", "RG", "MG", "PG", "SD", "FM", "EG", "30MM"].includes(m.grade) ? m.grade : "OTHER"),
+        scale: p.scale || m.scale || "1/144",
+        mold_year: p.mold_year || opt.official_msrp?.mold_year || null,
+        msrp_jpy: opt.official_msrp?.msrp_jpy || 0,
+        box_tier: p.box_tier || "medium",
+        queries_jp: p.query_jp ? [p.query_jp] : [],
+        queries_en: p.query_en ? [p.query_en] : [m.name],
+        queries_ar: p.query_ar ? [p.query_ar] : [m.name],
+        required_keywords: p.required_keywords || [],
+        excluded_keywords: p.excluded_keywords || [],
+        enabled: true,
+      }),
+    });
+    if (res && res.id) {
+      await api(`/api/scan?kit_id=${res.id}`, { method: "POST" });
+      toast(`"${p.official_name || m.name}" sumado a tu Watchlist y cruzado con caché.`);
+      loadMarket();
+    }
+  } catch (err) {
+    toast(`No se pudo sumar a Watchlist: ${err.message}`);
   }
 };
 
@@ -1741,6 +1914,44 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("stores-search").addEventListener("input", renderStoresLists);
+
+  const mktChips = document.getElementById("market-chips");
+  if (mktChips) {
+    mktChips.querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        marketActiveChip = chip.dataset.filter;
+        mktChips.querySelectorAll(".chip").forEach((c) => {
+          const on = c.dataset.filter === marketActiveChip;
+          c.classList.toggle("active", on);
+          c.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        loadMarket();
+      });
+    });
+  }
+  const mktSearch = document.getElementById("market-search");
+  if (mktSearch) {
+    let mktTimer = null;
+    mktSearch.addEventListener("input", () => {
+      clearTimeout(mktTimer);
+      mktTimer = setTimeout(loadMarket, 220);
+    });
+  }
+  const mktStock = document.getElementById("market-only-stock");
+  if (mktStock) mktStock.addEventListener("change", loadMarket);
+  const mktBackfill = document.getElementById("btn-market-backfill");
+  if (mktBackfill) {
+    mktBackfill.addEventListener("click", async () => {
+      mktBackfill.disabled = true;
+      try {
+        const res = await api("/api/market/backfill", { method: "POST" });
+        toast(`Sincronizado desde caché: ${res.upserted} ofertas (${res.snapshots} registros históricos nuevos)`);
+        await loadMarket();
+      } finally {
+        mktBackfill.disabled = false;
+      }
+    });
+  }
 
   const historyModal = document.getElementById("modal-history");
   document.getElementById("btn-close-detail").addEventListener("click", () => historyModal.close());

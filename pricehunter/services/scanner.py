@@ -22,6 +22,7 @@ from pricehunter.services.alert_engine import AlertEngine
 from pricehunter.services.bandai_msrp import lookup_official_msrp
 from pricehunter.services.fx import fetch_and_store_fx
 from pricehunter.services.landed_cost import calculate_landed_cost
+from pricehunter.services.market_index import MarketIndexService
 from pricehunter.services.notifiers import NotificationDispatcher
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ class ScanService:
     def __init__(self, db: Database, env_gemini_api_key: str = "") -> None:
         self.db = db
         self.env_gemini_api_key = env_gemini_api_key
+        self.market_index = MarketIndexService(db)
         self._scan_lock = asyncio.Lock()
         self.scheduler = AsyncIOScheduler()
         self._started = False
@@ -192,6 +194,11 @@ class ScanService:
         updated["in_stock_count"] = sum(1 for x in merged_items if x.get("in_stock", True))
         updated["punctual_checked"] = checked
         self._save_store_catalog_cache(store_id, updated)
+        if items:
+            with self.db.connect() as conn:
+                st_row = conn.execute("SELECT * FROM stores WHERE id = ?", (store_id,)).fetchone()
+            if st_row:
+                self.market_index.ingest_store_items(dict(st_row), items, is_complete_catalog=False)
 
     def _mark_store_cooldown(self, store_id: int, hours: float = 2.0) -> None:
         cached = self._load_store_catalog_cache(store_id)
@@ -310,6 +317,7 @@ class ScanService:
                     "items": [i.model_dump() for i in items],
                 },
             )
+            self.market_index.ingest_store_items(store, items, is_complete_catalog=bool(is_complete))
             logger.info(
                 "Catálogo global [%s] (%s): refrescado OK (%d productos, %d en stock, %d reqs, completo=%s)",
                 store["slug"],
@@ -402,6 +410,7 @@ class ScanService:
                 }
             )
             self._mark_store_status(store["id"], "ok", "")
+            self.market_index.ingest_store_items(store, items, is_complete_catalog=False)
             logger.info(
                 "ML Barrido General (%s): %d queries -> %d publicaciones cacheadas por %.0fh",
                 provider,

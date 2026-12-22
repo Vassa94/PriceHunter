@@ -1,0 +1,674 @@
+"""Índice global de mercado (Catálogo Histórico Unificado) con canonicalización anti-duplicados y delta-snapshots."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import unicodedata
+from typing import Any
+
+from pricehunter.connectors.ar_stores import MercadoLibreARConnector
+from pricehunter.db.database import Database, utcnow_iso
+from pricehunter.db.models import RawListing
+
+logger = logging.getLogger(__name__)
+
+# Sub-grados y líneas normalizados a su grado canónico
+_GRADE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("PG", "1/60", re.compile(r"\b(?:pg|perfect\s+grade|pgu)\b", re.I)),
+    ("MGEX", "1/100", re.compile(r"\bmgex\b", re.I)),
+    ("MGSD", "N/A", re.compile(r"\bmgsd\b", re.I)),
+    ("MG", "1/100", re.compile(r"\b(?:mg|master\s+grade)\b", re.I)),
+    ("FM", "1/100", re.compile(r"\b(?:fm|full\s+mechanics|re/100|re\s*1/100)\b", re.I)),
+    ("RG", "1/144", re.compile(r"\b(?:rg|real\s+grade)\b", re.I)),
+    (
+        "HG",
+        "1/144",
+        re.compile(
+            r"\b(?:hguc|hgce|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade)\b",
+            re.I,
+        ),
+    ),
+    ("EG", "1/144", re.compile(r"\b(?:eg|entry\s+grade)\b", re.I)),
+    ("FG", "1/144", re.compile(r"\b(?:fg|first\s+grade)\b", re.I)),
+    ("SD", "N/A", re.compile(r"\b(?:sdex|sdcs|sdw|bb\s*senshi|sd)\b", re.I)),
+    ("30MM", "1/144", re.compile(r"\b(?:30mm|30ms|30mf)\b", re.I)),
+    ("PLAIOBOT", "N/A", re.compile(r"\bplaiobot\b", re.I)),
+    ("MODEROID", "N/A", re.compile(r"\bmoderoid\b", re.I)),
+    ("HMM", "1/72", re.compile(r"\bhmm\b", re.I)),
+)
+
+# Subtítulos de series que algunos vendedores ponen y otros omiten
+_SERIES_SUBTITLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bendless\s+waltz\b", re.I), " ew "),
+    (re.compile(r"\bthe\s+witch\s+from\s+mercury\b", re.I), " "),
+    (re.compile(r"\bwitch\s+from\s+mercury\b", re.I), " "),
+    (re.compile(r"\biron[\s\-]+blooded\s+orphans\b", re.I), " "),
+    (re.compile(r"\bseed\s+freedom\b", re.I), " "),
+    (re.compile(r"\bseed\s+destiny\b", re.I), " "),
+    (re.compile(r"\bgundam\s+seed\b", re.I), " "),
+    (re.compile(r"\bgundam\s+wing\b", re.I), " "),
+    (re.compile(r"\bchar['’]?s\s+counterattack\b", re.I), " "),
+    (re.compile(r"\bmobile\s+suit\s+gundam\b", re.I), " "),
+    (re.compile(r"\bmobile\s+suit\b", re.I), " "),
+    (re.compile(r"\bcolor[\s\-]+coded\b", re.I), " "),
+    (re.compile(r"\bplastic\s+model(?:\s+kit)?\b", re.I), " "),
+    (re.compile(r"\bmodel\s+kit\b", re.I), " "),
+    (re.compile(r"\bpara\s+armar\b", re.I), " "),
+    (re.compile(r"\bsin\s+armar\b", re.I), " "),
+    (re.compile(r"\bver\.?\s*ka\b", re.I), " verka "),
+    (re.compile(r"\bver\.?\s*2\.0\b", re.I), " ver20 "),
+    (re.compile(r"\bver\.?\s*1\.5\b", re.I), " ver15 "),
+    (re.compile(r"\bver\.?\s*3\.0\b", re.I), " ver30 "),
+    (re.compile(r"\bside[\s\-]*f\b", re.I), " fukuoka "),
+)
+
+_FILLER_TOKENS = {
+    "bandai", "spirits", "namco", "hobby", "gunpla", "gundam", "model", "kit",
+    "plamo", "plastic", "maqueta", "figura", "figuras", "muneco", "juguete",
+    "original", "nuevo", "nueva", "japon", "japan", "importado", "sellado",
+    "envio", "gratis", "stock", "disponible", "coleccion", "coleccionable",
+    "unbuilt", "new", "scale", "escala", "action", "figure", "ver", "version",
+    "estandar", "standard", "edicion", "edition", "exclusiva", "exclusivo",
+    "exclusive", "limited", "limitada", "limitado", "molde", "moderno", "revive",
+    "hg", "hguc", "hgce", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd",
+    "hgbdr", "hggq", "hgfc", "hgaw", "rg", "mg", "mgex", "mgsd", "pg", "pgu",
+    "sd", "sdex", "sdcs", "eg", "fg", "fm", "re", "high", "real", "master",
+    "perfect", "entry", "first", "full", "mechanics", "grade", "super", "deformed",
+    "1/144", "1/100", "1/60", "1/72", "1:144", "1:100", "1:60", "144", "100", "60",
+    "de", "la", "el", "en", "con", "para", "del", "the", "of", "and", "set",
+    "sentinel", "good", "smile", "kotobukiya", "tamiya", "hasegawa", "aoshima",
+    "plaiobot", "moderoid", "hmm", "no", "num", "n",
+}
+
+# Códigos de catálogo puros (ej. oz-13ms, xxxg-01h, xvx-016, asw-g-08, msn-04) que pueden omitirse si el nombre está presente.
+# NO incluye códigos con sufijos de variante especial como msn-04ff (ff) o rx-78-2 cuando no hay otro nombre.
+_GENERIC_MODEL_CODE_RE = re.compile(
+    r"^(?:oz|xxxg|xvx|asw|zgmf|stts|gn|gat|zgm|rms|amx|msz|rx|ms|msn|ymx|gf13|gny|cb|svms|eb|v08|edm|md|cfp|gnx|rge|age|xvm)[\-][a-z0-9\-]+$",
+    re.I,
+)
+_VARIANT_CODE_KEEP_RE = re.compile(r"(?:04ff|ff$|f91|rx-78|ms-06[sc]?$|gp0\d)", re.I)
+
+# Descarte rápido de accesorios/herramientas que no son model kits
+_NOISE_PATTERNS = (
+    "decal", "calcoman", "water slide", "水転写", "action base", "stand base",
+    "nipper", "alicate", "pinza", "gundam marker", "marcador", "pintura",
+    "tamiya cement", "pegamento", "panel line", "lija", "pincel", "cutter",
+    "metal parts", "etching", "エッチング", "led unit", "solo caja", "manual",
+)
+
+
+def _strip_accents(text: str) -> str:
+    return unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+
+
+def is_accessory_or_tool(title: str) -> bool:
+    low = _strip_accents(title).lower()
+    raw_low = (title or "").lower()
+    return any(w in low or w in raw_low for w in _NOISE_PATTERNS)
+
+
+def extract_grade_and_scale(title: str) -> tuple[str, str]:
+    raw = str(title or "")
+    grade = ""
+    scale = ""
+    for g_code, def_scale, pat in _GRADE_PATTERNS:
+        if pat.search(raw):
+            grade = g_code
+            scale = def_scale
+            break
+    m_sc = re.search(r"\b1\s*[:/]\s*(144|100|60|72|48)\b", raw)
+    if m_sc:
+        scale = f"1/{m_sc.group(1)}"
+    return grade or "OTHER", scale or "N/A"
+
+
+def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, str, str]:
+    """Genera (canonical_key, canonical_name, grade, scale) determinístico para agrupar el mismo kit entre tiendas."""
+    raw = " ".join(str(title or "").strip().split())
+    grade, scale = extract_grade_and_scale(raw)
+    if grade == "OTHER" and grade_hint and grade_hint.upper() != "OTHER":
+        grade = grade_hint.upper()
+
+    work = _strip_accents(raw)
+    # Quitar SKUs Bandai de 6-7 dígitos (2655094, 5065588), números de índice (#38, No. 234) y años entre paréntesis
+    work = re.sub(r"\b(?:2\d{6}|50\d{5}|\d{6,8})\b", " ", work)
+    work = re.sub(r"(?:#|no\.?\s*)\d{1,3}\b", " ", work, flags=re.I)
+    work = re.sub(r"\(\s*(?:19|20)\d{2}\s*\)", " ", work)
+
+    for pat, repl in _SERIES_SUBTITLE_PATTERNS:
+        work = pat.sub(repl, work)
+
+    # Normalizar caracteres manteniendo guiones dentro de códigos (ej. rx-78-2, msn-04ff)
+    work = re.sub(r"[^a-zA-Z0-9\-]+", " ", work.lower())
+    raw_tokens = [t.strip("-") for t in work.split() if t.strip("-")]
+
+    # Filtrar tokens genéricos / ruido
+    meaningful: list[str] = []
+    seen_tok: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _FILLER_TOKENS:
+            continue
+        if tok.isdigit() and len(tok) <= 3:
+            # Conservar solo si es parte de número de modelo aislado corto relevante no trivial
+            continue
+        if len(tok) == 1 and tok not in ("v", "x", "z", "f", "g"):
+            continue
+        if tok not in seen_tok:
+            seen_tok.add(tok)
+            meaningful.append(tok)
+
+    # Separar códigos de catálogo genéricos vs palabras de nombre del Mobile Suit
+    non_code_words = [t for t in meaningful if not _GENERIC_MODEL_CODE_RE.match(t)]
+    if non_code_words:
+        # Si ya hay nombre propio (ej. "epyon", "sazabi", "heavyarms", "aerial"), quitar prefijos redundantes como oz-13ms/msn-04
+        # pero conservar códigos con variante especial (msn-04ff, f91, etc.)
+        kept = [
+            t for t in meaningful
+            if (not _GENERIC_MODEL_CODE_RE.match(t)) or bool(_VARIANT_CODE_KEEP_RE.search(t))
+        ]
+    else:
+        kept = meaningful
+
+    # Si no quedaron tokens latinos (ej. título 100% en japonés sin identidad previa), usar tokens JP limpios
+    if not kept:
+        jp_chunks = re.findall(r"[\u3040-\u30ff\u4e00-\u9fffー]+", raw)
+        jp_stop = {"ガンプラ", "ガンダム", "バンダイ", "プラモデル", "未組立", "新品", "未開封", "機動戦士"}
+        jp_clean = sorted({c for c in jp_chunks if len(c) >= 2 and c not in jp_stop})
+        if jp_clean:
+            key = f"{grade.lower()}|jp|{'|'.join(jp_clean[:4])}"
+            return key, raw[:120], grade, scale
+        fallback = re.sub(r"[^a-z0-9]+", "-", _strip_accents(raw).lower()).strip("-")[:60] or "unknown"
+        return f"{grade.lower()}|{fallback}", raw[:120], grade, scale
+
+    # Orden alfabético estable: "RG Gundam Epyon" == "Epyon RG 1/144 Bandai" -> "rg|epyon"
+    sorted_tokens = sorted(kept)[:6]
+    key = f"{grade.lower()}|{'|'.join(sorted_tokens)}"
+
+    # Construir un nombre legible limpio
+    clean_display = re.sub(r"\(\s*\d{6,8}\s*\)", "", raw)
+    clean_display = re.sub(r"\b(?:bandai\s+spirits|bandai\s+namco|model\s+kit|para\s+armar|original|nuevo)\b", "", clean_display, flags=re.I)
+    clean_display = re.sub(r"\s{2,}", " ", clean_display).strip(" -–|·/")
+    if len(clean_display) < 4:
+        clean_display = raw
+    return key, clean_display[:120], grade, scale
+
+
+class MarketIndexService:
+    """Persiste el catálogo histórico unificado de todas las tiendas (0 tokens IA, solo delta-snapshots)."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    @staticmethod
+    def _to_ars_base(price_original: float, currency: str, fx: dict[str, Any]) -> float:
+        cur = str(currency or "ARS").upper()
+        if cur == "ARS":
+            return round(float(price_original), 2)
+        ars_per_usd = float(fx.get("ars_per_usd_mep") or 1200.0)
+        if cur == "USD":
+            return round(float(price_original) * ars_per_usd, 2)
+        jpy_per_usd = float(fx.get("jpy_per_usd") or 152.0)
+        ars_per_jpy = float(fx.get("ars_per_jpy_mep") or (ars_per_usd / jpy_per_usd))
+        return round(float(price_original) * ars_per_jpy, 2)
+
+    def ingest_store_items(
+        self,
+        store: dict[str, Any],
+        items: list[RawListing],
+        *,
+        fx: dict[str, Any] | None = None,
+        is_complete_catalog: bool = False,
+    ) -> dict[str, int]:
+        """Guarda/actualiza todos los ítems de una tienda en market_offers + delta-snapshots en market_price_history."""
+        if not items:
+            return {"upserted": 0, "snapshots": 0}
+
+        fx_eff = fx or self.db.get_latest_fx()
+        store_id = int(store["id"])
+        store_slug = str(store["slug"])
+        now = utcnow_iso()
+
+        with self.db.connect() as conn:
+            # Cargar identidades conocidas para esta tienda (Tier 1)
+            ident_rows = conn.execute(
+                """
+                SELECT external_id, identified_name, identified_grade, is_authentic_official, condition
+                FROM listing_identities
+                WHERE store_slug = ?
+                """,
+                (store_slug,),
+            ).fetchall()
+            ident_by_ext = {str(r["external_id"]): dict(r) for r in ident_rows}
+
+            # Cargar kits activos de Watchlist para vincular títulos JP/EN/AR al mismo canonical_key (Tier 2)
+            wl_kits = [dict(r) for r in conn.execute("SELECT id, name, grade, scale, queries_jp, queries_en, queries_ar, required_keywords FROM kits").fetchall()]
+            wl_canonical: list[tuple[dict[str, Any], str, str, str, str]] = []
+            for k in wl_kits:
+                ck, _, cg, cs = canonicalize_title(str(k["name"]), grade_hint=str(k.get("grade") or ""))
+                wl_canonical.append((k, ck, str(k["name"]), cg, str(k.get("scale") or cs)))
+
+            existing_rows = conn.execute(
+                "SELECT id, external_id, price_ars_base, in_stock, canonical_key FROM market_offers WHERE store_id = ?",
+                (store_id,),
+            ).fetchall()
+            existing_by_ext = {str(r["external_id"]): dict(r) for r in existing_rows}
+
+            upserted = 0
+            snapshots = 0
+            seen_ext_ids: list[str] = []
+
+            for item in items:
+                if not item.title or item.price_original <= 0:
+                    continue
+                ext_id = str(item.external_id)
+                seen_ext_ids.append(ext_id)
+                ars_base = self._to_ars_base(item.price_original, item.currency, fx_eff)
+
+                ident = ident_by_ext.get(ext_id)
+                is_valid = not is_accessory_or_tool(item.title)
+
+                # Tier 1: identidad confirmada por Gemini (texto o Visión)
+                if ident is not None:
+                    ident_valid = bool(ident["is_authentic_official"]) and ident["condition"] not in (
+                        "built",
+                        "junk_parts",
+                        "accessory_only",
+                    )
+                    if not ident_valid:
+                        is_valid = False
+                    ident_name = str(ident.get("identified_name") or "").strip()
+                    ident_grade = str(ident.get("identified_grade") or "").strip()
+                    if ident_name:
+                        ck, _, grade, scale = canonicalize_title(ident_name, grade_hint=ident_grade)
+                        cname = ident_name
+                    else:
+                        ck, cname, grade, scale = canonicalize_title(item.title)
+                else:
+                    # Tier 2: si coincide claramente con un kit de Watchlist (incluye japonés katakana), heredar su clave canónica
+                    matched_wl = None
+                    if is_valid and item.in_stock:
+                        for wk, wck, wname, wgrade, wscale in wl_canonical:
+                            q_ar = ""
+                            try:
+                                qa_list = json.loads(wk.get("queries_ar") or "[]")
+                                q_ar = qa_list[0] if qa_list else ""
+                            except Exception:
+                                pass
+                            if MercadoLibreARConnector.match_catalog_for_kit([item], wk, query_ar=q_ar, max_results=1):
+                                matched_wl = (wck, wname, wgrade, wscale)
+                                break
+                    if matched_wl:
+                        ck, cname, grade, scale = matched_wl
+                    else:
+                        # Tier 3: normalizador determinístico Gunpla/Plamo (0 tokens IA)
+                        ck, cname, grade, scale = canonicalize_title(item.title)
+
+                prev = existing_by_ext.get(ext_id)
+                price_changed = False
+                stock_changed = False
+                prev_price_to_store: float | None = None
+                last_change_at: str | None = None
+
+                if prev is not None:
+                    old_price = float(prev["price_ars_base"])
+                    old_stock = int(prev["in_stock"])
+                    if old_price > 0 and abs(ars_base - old_price) / old_price >= 0.01:
+                        price_changed = True
+                        prev_price_to_store = old_price
+                        last_change_at = now
+                    if int(item.in_stock) != old_stock:
+                        stock_changed = True
+
+                conn.execute(
+                    """
+                    INSERT INTO market_offers (
+                        store_id, external_id, canonical_key, canonical_name, grade, scale,
+                        title, url, proxy_url, image_url, seller_name,
+                        price_original, currency, price_ars_base, prev_price_ars,
+                        in_stock, is_valid, first_seen_at, last_seen_at, last_price_change_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(store_id, external_id) DO UPDATE SET
+                        canonical_key = excluded.canonical_key,
+                        canonical_name = CASE
+                            WHEN length(excluded.canonical_name) >= 4 THEN excluded.canonical_name
+                            ELSE market_offers.canonical_name
+                        END,
+                        grade = CASE WHEN excluded.grade != 'OTHER' THEN excluded.grade ELSE market_offers.grade END,
+                        scale = CASE WHEN excluded.scale != 'N/A' THEN excluded.scale ELSE market_offers.scale END,
+                        title = excluded.title,
+                        url = excluded.url,
+                        proxy_url = excluded.proxy_url,
+                        image_url = CASE WHEN excluded.image_url != '' THEN excluded.image_url ELSE market_offers.image_url END,
+                        seller_name = excluded.seller_name,
+                        price_original = excluded.price_original,
+                        currency = excluded.currency,
+                        price_ars_base = excluded.price_ars_base,
+                        prev_price_ars = CASE WHEN excluded.prev_price_ars IS NOT NULL THEN excluded.prev_price_ars ELSE market_offers.prev_price_ars END,
+                        in_stock = excluded.in_stock,
+                        is_valid = excluded.is_valid,
+                        last_seen_at = excluded.last_seen_at,
+                        last_price_change_at = CASE WHEN excluded.last_price_change_at IS NOT NULL THEN excluded.last_price_change_at ELSE market_offers.last_price_change_at END
+                    """,
+                    (
+                        store_id,
+                        ext_id,
+                        ck,
+                        cname,
+                        grade,
+                        scale,
+                        item.title[:220],
+                        item.url,
+                        item.proxy_url,
+                        item.image_url,
+                        item.seller_name,
+                        item.price_original,
+                        item.currency,
+                        ars_base,
+                        prev_price_to_store,
+                        int(item.in_stock),
+                        int(is_valid),
+                        now,
+                        now,
+                        last_change_at,
+                    ),
+                )
+                upserted += 1
+
+                # Delta-snapshot: guardar historial SOLO si es nuevo, cambió precio >=1% o cambió stock
+                if prev is None or price_changed or stock_changed:
+                    offer_row = conn.execute(
+                        "SELECT id FROM market_offers WHERE store_id = ? AND external_id = ?",
+                        (store_id, ext_id),
+                    ).fetchone()
+                    if offer_row:
+                        conn.execute(
+                            """
+                            INSERT INTO market_price_history (
+                                offer_id, canonical_key, store_id, price_original, currency,
+                                price_ars_base, in_stock, captured_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                int(offer_row["id"]),
+                                ck,
+                                store_id,
+                                item.price_original,
+                                item.currency,
+                                ars_base,
+                                int(item.in_stock),
+                                now,
+                            ),
+                        )
+                        snapshots += 1
+
+            # Si fue un catálogo completo (ej. Gemu / WooCommerce / Gunpla AR), marcar faltantes como sin stock
+            if is_complete_catalog and seen_ext_ids:
+                placeholders = ",".join("?" for _ in seen_ext_ids)
+                conn.execute(
+                    f"UPDATE market_offers SET in_stock = 0 WHERE store_id = ? AND in_stock = 1 AND external_id NOT IN ({placeholders})",
+                    [store_id, *seen_ext_ids],
+                )
+
+        return {"upserted": upserted, "snapshots": snapshots}
+
+    def relink_identity(
+        self,
+        store_slug: str,
+        external_id: str,
+        *,
+        identified_name: str,
+        identified_grade: str,
+        is_valid: bool,
+    ) -> int:
+        """Re-vincula en market_offers una publicación ambigua apenas Gemini descubre qué kit real es (fusiona duplicados)."""
+        with self.db.connect() as conn:
+            st = conn.execute("SELECT id FROM stores WHERE slug = ?", (store_slug,)).fetchone()
+            if not st:
+                return 0
+            store_id = int(st["id"])
+            if not is_valid:
+                cur = conn.execute(
+                    "UPDATE market_offers SET is_valid = 0 WHERE store_id = ? AND external_id = ?",
+                    (store_id, external_id),
+                )
+                return cur.rowcount
+            if not identified_name:
+                return 0
+            ck, _, grade, scale = canonicalize_title(identified_name, grade_hint=identified_grade)
+            cur = conn.execute(
+                """
+                UPDATE market_offers
+                SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ?, is_valid = 1
+                WHERE store_id = ? AND external_id = ?
+                """,
+                (ck, identified_name[:120], grade, scale, store_id, external_id),
+            )
+            if cur.rowcount > 0:
+                offer = conn.execute(
+                    "SELECT id FROM market_offers WHERE store_id = ? AND external_id = ?",
+                    (store_id, external_id),
+                ).fetchone()
+                if offer:
+                    conn.execute(
+                        "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
+                        (ck, int(offer["id"])),
+                    )
+            return cur.rowcount
+
+    def backfill_from_caches(self) -> dict[str, int]:
+        """Puebla market_offers a partir de todos los cachés de tiendas y ML ya guardados en SQLite (0 HTTP)."""
+        fx = self.db.get_latest_fx()
+        total_upserted = 0
+        total_snapshots = 0
+        with self.db.connect() as conn:
+            stores = [dict(r) for r in conn.execute("SELECT * FROM stores").fetchall()]
+            cat_rows = {
+                str(r["key"]): str(r["value_json"])
+                for r in conn.execute(
+                    "SELECT key, value_json FROM app_settings WHERE key LIKE 'store_catalog_cache_%' OR key = 'ml_sweep_cache'"
+                ).fetchall()
+            }
+
+        for st in stores:
+            raw_json = cat_rows.get("ml_sweep_cache") if st["slug"] == "mercadolibre_ar" else cat_rows.get(f"store_catalog_cache_{st['id']}")
+            if not raw_json:
+                continue
+            try:
+                payload = json.loads(raw_json) or {}
+                raw_items = [RawListing(**x) for x in (payload.get("items") or [])]
+                if not raw_items:
+                    continue
+                res = self.ingest_store_items(
+                    st,
+                    raw_items,
+                    fx=fx,
+                    is_complete_catalog=bool(payload.get("is_complete", False)),
+                )
+                total_upserted += res["upserted"]
+                total_snapshots += res["snapshots"]
+            except Exception as exc:
+                logger.debug("Error backfill mercado para %s: %s", st["slug"], exc)
+        return {"upserted": total_upserted, "snapshots": total_snapshots}
+
+    def list_grouped(
+        self,
+        *,
+        q: str = "",
+        region: str = "",
+        grade: str = "",
+        only_in_stock: bool = True,
+        only_drops: bool = False,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Devuelve el catálogo global deduplicado por canonical_key con mejores precios AR/JP y bajadas."""
+        with self.db.connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT mo.*, s.name AS store_name, s.slug AS store_slug, s.region AS store_region
+                    FROM market_offers mo
+                    JOIN stores s ON s.id = mo.store_id
+                    WHERE mo.is_valid = 1 AND s.enabled = 1
+                    ORDER BY mo.price_ars_base ASC
+                    """
+                ).fetchall()
+            ]
+            wl_names = {
+                canonicalize_title(str(r["name"]), grade_hint=str(r["grade"] or ""))[0]: int(r["id"])
+                for r in conn.execute("SELECT id, name, grade FROM kits").fetchall()
+            }
+
+        groups: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            if only_in_stock and not r["in_stock"]:
+                continue
+            ck = str(r["canonical_key"])
+            g = groups.get(ck)
+            if g is None:
+                g = {
+                    "canonical_key": ck,
+                    "name": r["canonical_name"],
+                    "grade": r["grade"] or "OTHER",
+                    "scale": r["scale"] or "N/A",
+                    "image_url": r["image_url"] or "",
+                    "watchlist_kit_id": wl_names.get(ck),
+                    "offers": [],
+                    "best_ar": None,
+                    "best_jp": None,
+                    "stores_count": 0,
+                    "in_stock_count": 0,
+                    "best_drop_pct": None,
+                    "last_seen_at": r["last_seen_at"],
+                }
+                groups[ck] = g
+
+            # Preferir nombre limpio más descriptivo o imagen si faltaba
+            if not g["image_url"] and r["image_url"]:
+                g["image_url"] = r["image_url"]
+            if g["grade"] == "OTHER" and r["grade"] and r["grade"] != "OTHER":
+                g["grade"] = r["grade"]
+            if r["last_seen_at"] and r["last_seen_at"] > (g["last_seen_at"] or ""):
+                g["last_seen_at"] = r["last_seen_at"]
+
+            drop_pct = None
+            if r["prev_price_ars"] and float(r["prev_price_ars"]) > float(r["price_ars_base"]):
+                drop_pct = round((1.0 - float(r["price_ars_base"]) / float(r["prev_price_ars"])) * 100.0, 1)
+                if g["best_drop_pct"] is None or drop_pct > g["best_drop_pct"]:
+                    g["best_drop_pct"] = drop_pct
+
+            offer_summary = {
+                "offer_id": int(r["id"]),
+                "store_id": int(r["store_id"]),
+                "store_name": r["store_name"],
+                "store_slug": r["store_slug"],
+                "region": r["store_region"],
+                "title": r["title"],
+                "url": r["url"],
+                "proxy_url": r["proxy_url"],
+                "price_original": float(r["price_original"]),
+                "currency": r["currency"],
+                "price_ars_base": float(r["price_ars_base"]),
+                "prev_price_ars": float(r["prev_price_ars"]) if r["prev_price_ars"] is not None else None,
+                "drop_pct": drop_pct,
+                "in_stock": bool(r["in_stock"]),
+                "last_seen_at": r["last_seen_at"],
+            }
+            g["offers"].append(offer_summary)
+            if offer_summary["in_stock"]:
+                g["in_stock_count"] += 1
+                if r["store_region"] == "AR":
+                    if g["best_ar"] is None or offer_summary["price_ars_base"] < g["best_ar"]["price_ars_base"]:
+                        g["best_ar"] = offer_summary
+                elif r["store_region"] == "JP":
+                    if g["best_jp"] is None or offer_summary["price_ars_base"] < g["best_jp"]["price_ars_base"]:
+                        g["best_jp"] = offer_summary
+
+        q_low = _strip_accents(q).lower().strip()
+        grade_up = (grade or "").strip().upper()
+        reg_up = (region or "").strip().upper()
+
+        result_list: list[dict[str, Any]] = []
+        for g in groups.values():
+            g["stores_count"] = len({o["store_id"] for o in g["offers"]})
+            if reg_up == "AR" and g["best_ar"] is None:
+                continue
+            if reg_up == "JP" and g["best_jp"] is None:
+                continue
+            if grade_up and g["grade"] != grade_up:
+                continue
+            if only_drops and (g["best_drop_pct"] is None or g["best_drop_pct"] < 1.0):
+                continue
+            if q_low:
+                hay = _strip_accents(
+                    f"{g['name']} {g['canonical_key']} " + " ".join(o["title"] for o in g["offers"][:5])
+                ).lower()
+                if not all(tok in hay for tok in q_low.split()):
+                    continue
+            result_list.append(g)
+
+        # Ordenar: primero los que bajaron de precio, luego más tiendas / mejor precio AR
+        result_list.sort(
+            key=lambda x: (
+                0 if (x["best_drop_pct"] or 0) >= 3.0 else 1,
+                -(x["best_drop_pct"] or 0),
+                -x["stores_count"],
+                (x["best_ar"]["price_ars_base"] if x["best_ar"] else 9e12),
+                x["name"].lower(),
+            )
+        )
+
+        total_offers = sum(len(g["offers"]) for g in groups.values())
+        drops_count = sum(1 for g in groups.values() if (g["best_drop_pct"] or 0) >= 1.0)
+        return {
+            "total_models": len(groups),
+            "filtered_models": len(result_list),
+            "total_offers": total_offers,
+            "drops_count": drops_count,
+            "items": result_list[: max(1, min(int(limit), 300))],
+        }
+
+    def get_canonical_history(self, canonical_key: str) -> dict[str, Any]:
+        """Devuelve ofertas activas e historial delta de precios de un modelo canónico."""
+        with self.db.connect() as conn:
+            offers = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT mo.*, s.name AS store_name, s.slug AS store_slug, s.region AS store_region
+                    FROM market_offers mo
+                    JOIN stores s ON s.id = mo.store_id
+                    WHERE mo.canonical_key = ? AND mo.is_valid = 1
+                    ORDER BY mo.in_stock DESC, mo.price_ars_base ASC
+                    """,
+                    (canonical_key,),
+                ).fetchall()
+            ]
+            history = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT h.offer_id, h.captured_at, h.price_original, h.currency, h.price_ars_base,
+                           h.in_stock, s.name AS store_name, s.region AS store_region, mo.title AS offer_title
+                    FROM market_price_history h
+                    JOIN stores s ON s.id = h.store_id
+                    LEFT JOIN market_offers mo ON mo.id = h.offer_id
+                    WHERE h.canonical_key = ?
+                    ORDER BY h.captured_at ASC LIMIT 300
+                    """,
+                    (canonical_key,),
+                ).fetchall()
+            ]
+        name = offers[0]["canonical_name"] if offers else canonical_key
+        grade = offers[0]["grade"] if offers else "OTHER"
+        scale = offers[0]["scale"] if offers else "N/A"
+        return {
+            "canonical_key": canonical_key,
+            "name": name,
+            "grade": grade,
+            "scale": scale,
+            "offers": offers,
+            "history": history,
+        }

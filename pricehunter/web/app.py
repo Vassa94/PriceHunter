@@ -83,6 +83,14 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 "UPDATE scrape_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'",
                 (utcnow_iso(),),
             )
+            mkt_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM market_offers").fetchone()["c"])
+        if mkt_cnt == 0:
+            try:
+                bf = scanner.market_index.backfill_from_caches()
+                if bf["upserted"]:
+                    logger.info("Índice global de mercado inicializado desde caché (%d ofertas)", bf["upserted"])
+            except Exception:
+                pass
         if not cfg.disable_scheduler:
             scanner.start_scheduler()
             logger.info("Scheduler PriceHunter iniciado. Próximas corridas: %s", scanner.next_runs())
@@ -1034,6 +1042,32 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             box_tier=req.box_tier,
             punctual_fallback=req.punctual_fallback,
         )
+
+    @app.get("/api/market")
+    async def api_market_list(
+        q: str = Query(default=""),
+        region: str = Query(default=""),
+        grade: str = Query(default=""),
+        only_in_stock: bool = Query(default=True),
+        only_drops: bool = Query(default=False),
+        limit: int = Query(default=120, ge=1, le=300),
+    ):
+        return scanner.market_index.list_grouped(
+            q=q,
+            region=region,
+            grade=grade,
+            only_in_stock=only_in_stock,
+            only_drops=only_drops,
+            limit=limit,
+        )
+
+    @app.get("/api/market/history")
+    async def api_market_history(key: str = Query(..., min_length=1)):
+        return scanner.market_index.get_canonical_history(key)
+
+    @app.post("/api/market/backfill")
+    async def api_market_backfill():
+        return scanner.market_index.backfill_from_caches()
 
     @app.post("/api/landed/simulate")
     async def simulate_landed(req: SimulateRequest):

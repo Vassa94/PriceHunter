@@ -178,6 +178,49 @@ CREATE TABLE IF NOT EXISTS listing_identities (
 
 CREATE INDEX IF NOT EXISTS idx_identities_store_ext ON listing_identities(store_slug, external_id);
 
+CREATE TABLE IF NOT EXISTS market_offers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    canonical_name TEXT NOT NULL,
+    grade TEXT NOT NULL DEFAULT '',
+    scale TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    proxy_url TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    seller_name TEXT NOT NULL DEFAULT '',
+    price_original REAL NOT NULL,
+    currency TEXT NOT NULL,
+    price_ars_base REAL NOT NULL,
+    prev_price_ars REAL,
+    in_stock INTEGER NOT NULL DEFAULT 1,
+    is_valid INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_price_change_at TEXT,
+    UNIQUE(store_id, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_offers_canonical ON market_offers(canonical_key, is_valid, in_stock);
+CREATE INDEX IF NOT EXISTS idx_market_offers_store ON market_offers(store_id);
+
+CREATE TABLE IF NOT EXISTS market_price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    offer_id INTEGER NOT NULL REFERENCES market_offers(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    store_id INTEGER NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+    price_original REAL NOT NULL,
+    currency TEXT NOT NULL,
+    price_ars_base REAL NOT NULL,
+    in_stock INTEGER NOT NULL DEFAULT 1,
+    captured_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_market_hist_canonical ON market_price_history(canonical_key, captured_at);
+CREATE INDEX IF NOT EXISTS idx_market_hist_offer ON market_price_history(offer_id, captured_at);
+
 CREATE TABLE IF NOT EXISTS price_snapshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
