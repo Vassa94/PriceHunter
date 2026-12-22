@@ -23,6 +23,10 @@ from pricehunter.db.models import RawListing
 class SurugayaJPConnector(BaseConnector):
     """Scraper para Suruga-ya Japón (suruga-ya.jp)."""
 
+    rate_limit_delay = 1.8
+    default_cache_hours = 8.0
+    DEFAULT_SWEEP_QUERIES = ("ガンプラ RG 1/144", "ガンプラ HG 1/144")
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -72,6 +76,10 @@ class SurugayaJPConnector(BaseConnector):
 class SurugayaENConnector(BaseConnector):
     """Scraper para Suruga-ya Internacional (suruga-ya.com, con campañas Free Shipping)."""
 
+    rate_limit_delay = 1.8
+    default_cache_hours = 8.0
+    DEFAULT_SWEEP_QUERIES = ("Bandai RG 1/144", "Bandai HG 1/144")
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -118,6 +126,10 @@ class SurugayaENConnector(BaseConnector):
 
 class MercariJPConnector(BaseConnector):
     """Parser de Mercari Japan con detección de Mercari Shops oficiales (Mandarake, Suruga-ya, etc.)."""
+
+    rate_limit_delay = 1.6
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("ガンプラ RG 1/144", "ガンプラ HG 1/144")
 
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
@@ -237,6 +249,10 @@ class MercariJPConnector(BaseConnector):
 class JDirectShoppingConnector(BaseConnector):
     """Scraper para JDirectItems Shopping (ex Yahoo! Shopping Japan)."""
 
+    rate_limit_delay = 1.6
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("ガンプラ RG 1/144", "ガンプラ HG 1/144")
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -289,6 +305,10 @@ class JDirectShoppingConnector(BaseConnector):
 class MandarakeConnector(BaseConnector):
     """Scraper directo para Mandarake (order.mandarake.co.jp)."""
 
+    rate_limit_delay = 1.6
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("RG 1/144 Gundam", "HG 1/144 Gundam")
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -337,6 +357,10 @@ class MandarakeConnector(BaseConnector):
 
 class AmazonJPConnector(BaseConnector):
     """Scraper resiliente para Amazon Japan (amazon.co.jp)."""
+
+    rate_limit_delay = 2.4
+    default_cache_hours = 8.0
+    DEFAULT_SWEEP_QUERIES = ("BANDAI SPIRITS RG 1/144", "BANDAI SPIRITS HG 1/144")
 
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
@@ -392,6 +416,10 @@ class AmazonJPConnector(BaseConnector):
 class HLJConnector(BaseConnector):
     """Scraper para HobbyLink Japan (hlj.com — Private Warehouse + livePrice JSON)."""
 
+    rate_limit_delay = 1.2
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("RG 1/144 Gundam", "HG 1/144 Gundam", "MG 1/100 Gundam")
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -436,16 +464,19 @@ class HLJConnector(BaseConnector):
 
         price_data: dict = {}
         try:
-            r = await client.get(
-                f"{self.base_url}/search/livePrice/",
-                params={"item_codes": ",".join(codes)},
-                headers={"User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest"},
-                timeout=12.0,
-            )
-            if r.status_code == 200:
-                price_data = r.json()
+            for i in range(0, len(codes), 24):
+                chunk = codes[i : i + 24]
+                r = await client.get(
+                    f"{self.base_url}/search/livePrice/",
+                    params={"item_codes": ",".join(chunk)},
+                    headers={"User-Agent": "Mozilla/5.0", "X-Requested-With": "XMLHttpRequest"},
+                    timeout=12.0,
+                )
+                if r.status_code == 200 and isinstance(r.json(), dict):
+                    price_data.update(r.json())
         except Exception:
-            return []
+            if not price_data:
+                return []
 
         results: list[RawListing] = []
         for st in stubs:

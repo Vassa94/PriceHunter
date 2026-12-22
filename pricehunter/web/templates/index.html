@@ -1,14 +1,25 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PriceHunter · Radar Gunpla JP ↔ AR</title>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-18" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-18" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("pricehunter_theme");
+        if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-20" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-18" defer></script>
+  <script src="/static/app.js?v={{ version }}-20" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -33,6 +44,7 @@
       <div class="topbar-actions">
         <div id="fx-ticker" class="fx-pill desktop-only-pill">Cargando cotizaciones...</div>
         <div id="sched-pill" class="status-pill desktop-only-pill"><i data-lucide="clock" class="ic" aria-hidden="true"></i><span>Scheduler</span></div>
+        <button type="button" id="btn-theme-toggle" class="btn btn-ghost btn-icon" title="Cambiar entre modo Oscuro (Hangar) y Claro (Ver.Ka)" aria-label="Cambiar tema visual"><i data-lucide="sun" class="ic" aria-hidden="true"></i></button>
         <button type="button" id="btn-refresh-fx" class="btn btn-ghost" title="Actualizar cotizaciones JPY/USD y Dólar MEP" aria-label="Actualizar cotizaciones FX"><i data-lucide="refresh-cw" class="ic" aria-hidden="true"></i><span>FX</span></button>
         <button type="button" id="btn-scan-now" class="btn btn-primary"><i data-lucide="zap" class="ic" aria-hidden="true"></i><span class="scan-label-full">Escanear ahora</span><span class="scan-label-short">Escanear</span></button>
       </div>
@@ -731,32 +743,39 @@
     </form>
   </dialog>
 
-  <!-- MODAL: CONFIGURAR CATÁLOGO COMPLETO POR TIENDA -->
+  <!-- MODAL: CONFIGURAR BARRIDO GLOBAL / CATÁLOGO Y CACHÉ POR TIENDA -->
   <dialog id="modal-store-catalog" class="modal">
     <form id="form-store-catalog" class="form-grid">
       <div class="panel-head" style="margin-bottom:0;">
-        <h3 id="modal-store-catalog-title">Modo Catálogo Completo</h3>
-        <span id="store-catalog-badge" class="badge badge-muted">Búsqueda por kit</span>
+        <h3 id="modal-store-catalog-title">Barrido Global y Caché</h3>
+        <span id="store-catalog-badge" class="badge badge-import">Barrido global</span>
       </div>
       <input type="hidden" name="store_id" />
       <p class="kit-meta" style="margin:0;">
-        Si esta tienda tiene una categoría con todos sus Gunpla/Model Kits, pegá esa URL acá. PriceHunter descarga el catálogo paginado <strong>1 sola vez</strong>, lo guarda en caché y cruza toda tu Watchlist en local (la IA solo desambigua candidatos reales).
+        PriceHunter descarga un barrido amplio o catálogo completo <strong>1 sola vez</strong>, lo guarda en caché SQLite y cruza toda tu Watchlist en local para evitar bloqueos HTTP 503/403. Las consultas puntuales quedan solo para desambiguación.
       </p>
-      <label>URL de categoría / catálogo completo (dejá vacío para volver a búsqueda por kit)
+      <label class="toggle-inline">
+        <input type="checkbox" name="global_sweep" checked />
+        <span>Usar Barrido Global + Caché (recomendado para no saturar la tienda)</span>
+      </label>
+      <label>Búsquedas amplias de barrido (separadas por coma · dejá vacío para usar el preset de la tienda)
+        <input type="text" name="sweep_queries" id="store-sweep-queries" placeholder="Ej: gundam, bandai" />
+      </label>
+      <label>URL de categoría / catálogo completo (opcional · priorizada sobre el barrido por búsqueda)
         <input type="url" name="catalog_url" placeholder="Ej: https://www.gemu.com.ar/diy-toys/bandai/gundam/?sort_by=price-ascending" />
       </label>
       <div class="inline-pair">
         <label>Máx. páginas a recorrer
-          <input type="number" name="catalog_max_pages" min="1" max="25" value="8" />
+          <input type="number" name="catalog_max_pages" min="1" max="25" value="6" />
         </label>
         <label>Vigencia caché (horas)
-          <input type="number" name="catalog_cache_hours" min="1" max="72" value="4" />
+          <input type="number" name="catalog_cache_hours" min="1" max="168" value="6" />
         </label>
       </div>
       <div id="store-catalog-cache-info" class="kit-meta"></div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" onclick="document.getElementById('modal-store-catalog').close()">Cancelar</button>
-        <button type="button" class="btn" id="btn-store-catalog-refresh">Cargar catálogo y cruzar ahora</button>
+        <button type="button" class="btn" id="btn-store-catalog-refresh">Refrescar caché y cruzar ahora</button>
         <button type="submit" class="btn btn-primary">Guardar</button>
       </div>
     </form>

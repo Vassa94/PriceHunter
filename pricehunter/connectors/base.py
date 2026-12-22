@@ -6,12 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import re
 from abc import ABC, abstractmethod
 from typing import Any
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
+from bs4 import BeautifulSoup
 
 from pricehunter.db.models import ConditionType, RawListing, SellerType
 
@@ -19,11 +21,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "es-AR,es;q=0.9,en-US;q=0.8,ja;q=0.7",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
 }
 
 OFFICIAL_JP_SHOPS = (
@@ -173,6 +179,10 @@ class BaseConnector(ABC):
 
     timeout_seconds: float = 18.0
     rate_limit_delay: float = 0.6
+    DEFAULT_SWEEP_QUERIES: tuple[str, ...] = ("gundam",)
+    default_sweep_max_results: int = 48
+    default_cache_hours: float = 6.0
+    uses_path_pagination: bool = False
 
     def __init__(self, store_row: dict[str, Any], proxy_name: str = "JPFans") -> None:
         self.store = store_row
@@ -203,7 +213,8 @@ class BaseConnector(ABC):
         req_headers = dict(DEFAULT_HEADERS)
         if headers:
             req_headers.update(headers)
-        await asyncio.sleep(self.rate_limit_delay)
+        if self.rate_limit_delay > 0:
+            await asyncio.sleep(self.rate_limit_delay + random.uniform(0.1, 0.45))
         resp = await client.get(url, headers=req_headers, timeout=self.timeout_seconds, follow_redirects=True)
         check_not_blocked(resp.text, resp.status_code)
         resp.raise_for_status()
@@ -214,6 +225,144 @@ class BaseConnector(ABC):
 
     def get_catalog_url(self) -> str:
         return str(self.config.get("catalog_url") or "").strip()
+
+    def is_global_sweep_enabled(self) -> bool:
+        """Todas las tiendas usan Barrido Global + Caché por defecto salvo que se desactive explícitamente."""
+        if self.get_catalog_url():
+            return True
+        return bool(self.config.get("global_sweep", True))
+
+    def get_sweep_queries(self) -> list[str]:
+        raw = self.config.get("sweep_queries")
+        if isinstance(raw, list):
+            cleaned = [str(x).strip() for x in raw if str(x).strip()]
+            if cleaned:
+                return cleaned[:6]
+        elif isinstance(raw, str) and raw.strip():
+            cleaned = [x.strip() for x in raw.split(",") if x.strip()]
+            if cleaned:
+                return cleaned[:6]
+        return list(self.DEFAULT_SWEEP_QUERIES)
+
+    def get_cache_hours(self) -> float:
+        try:
+            raw = self.config.get("catalog_cache_hours")
+            if raw is None or raw == "":
+                return float(self.default_cache_hours)
+            return max(0.5, min(float(raw), 168.0))
+        except (TypeError, ValueError):
+            return float(self.default_cache_hours)
+
+    async def fetch_global_catalog(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        max_pages: int = 8,
+    ) -> tuple[list[RawListing], int, str, bool]:
+        """Descarga 1 catálogo global de la tienda (URL de catálogo o barrido amplio secuencial).
+
+        Devuelve (items, requests_made, mode, is_complete_catalog).
+        """
+        cat_url = self.get_catalog_url()
+        if cat_url:
+            items, pages = await self.fetch_catalog(client, catalog_url=cat_url, max_pages=max_pages)
+            return items, pages, "catalog_url", True
+
+        queries = self.get_sweep_queries()
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        reqs = 0
+        last_exc: Exception | None = None
+
+        for q in queries:
+            try:
+                batch = await self.search(client, q, max_results=self.default_sweep_max_results)
+                reqs += 1
+            except ConnectorBlockedError as exc:
+                if combined:
+                    # Conservar los ítems ya obtenidos antes del bloqueo
+                    logger.warning("[%s] Bloqueo parcial en barrido tras %d ítems: %s", self.slug, len(combined), exc)
+                    break
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+            for it in batch:
+                if it.external_id in seen:
+                    continue
+                seen.add(it.external_id)
+                combined.append(it)
+
+        if not combined and last_exc is not None:
+            raise last_exc
+        return combined, max(1, reqs), "global_sweep", False
+
+    @staticmethod
+    def build_path_paginated_url(catalog_url: str, page: int) -> str:
+        """Construye URLs con paginación por ruta (/page/2/?...) típica de WordPress/WooCommerce."""
+        parsed = urlparse(catalog_url.strip())
+        clean_path = re.sub(r"/page/\d+/?$", "/", parsed.path or "/")
+        if not clean_path.endswith("/"):
+            clean_path += "/"
+        target_path = clean_path if page <= 1 else f"{clean_path}page/{int(page)}/"
+        return urlunparse(parsed._replace(path=target_path))
+
+    @staticmethod
+    def _is_path_paginated_url(url: str) -> bool:
+        low = (url or "").lower()
+        return bool(
+            re.search(r"/page/\d+/?", low)
+            or "/product-category/" in low
+            or "/categoria-producto/" in low
+            or "/shop/" in low
+            or "/tienda/" in low
+        )
+
+    def extract_next_page_url(self, html: str, current_url: str, next_page: int) -> tuple[str | None, bool]:
+        """Detecta dinámicamente el enlace a la página siguiente en el HTML.
+
+        Devuelve (next_url, has_pagination_widget). Si has_pagination_widget es True y next_url es None,
+        significa que el sitio mostró barra de paginación y ya estamos en la última página.
+        """
+        soup = BeautifulSoup(html, "lxml")
+
+        # 1. Estándares explícitos <link rel="next"> y <a rel="next">
+        for sel in (
+            "link[rel='next'][href]",
+            "a[rel='next'][href]",
+            ".woocommerce-pagination a.next[href]",
+            "a.next.page-numbers[href]",
+            ".pagination a.next[href]",
+            "nav.pagination a.next[href]",
+            "a.next[href]",
+            "a[aria-label*='siguiente' i][href]",
+            "a[aria-label*='next' i][href]",
+        ):
+            el = soup.select_one(sel)
+            if el and el.get("href"):
+                href = str(el.get("href") or "").strip()
+                if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+                    return urljoin(current_url, href), True
+
+        # 2. Buscar dentro de contenedores de paginación un link que apunte a /page/{next_page}/ o page={next_page}
+        pag_containers = soup.select(
+            ".woocommerce-pagination, nav.pagination, .pagination, .page-numbers, .nav-links, ul.page-list"
+        )
+        has_widget = bool(pag_containers)
+        num_str = str(int(next_page))
+        path_re = re.compile(rf"/page/{num_str}(?:/|\?|$)", re.I)
+        query_re = re.compile(rf"[?&](?:page|paged|p)={num_str}(?:&|$)", re.I)
+
+        for box in pag_containers:
+            for a in box.select("a[href]"):
+                href = str(a.get("href") or "").strip()
+                if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+                    continue
+                full = urljoin(current_url, href)
+                if path_re.search(full) or query_re.search(full) or a.get_text(strip=True) == num_str:
+                    return full, True
+
+        return None, has_widget
 
     @staticmethod
     def build_paginated_url(
@@ -242,20 +391,30 @@ class BaseConnector(ABC):
         catalog_url: str | None = None,
         max_pages: int = 8,
     ) -> tuple[list[RawListing], int]:
-        """Descarga un catálogo completo paginado (1 sola pasada para todos los kits)."""
+        """Descarga un catálogo completo paginado detectando automáticamente /page/N/, rel=next o ?page=N."""
         base_cat = (catalog_url or self.get_catalog_url()).strip()
         if not base_cat or not hasattr(self, "parse_html"):
             return [], 0
 
+        path_style = bool(self.uses_path_pagination or self._is_path_paginated_url(base_cat))
         combined: list[RawListing] = []
         seen: set[str] = set()
+        visited_urls: set[str] = set()
         pages_fetched = 0
         limit_pages = max(1, min(int(max_pages or 8), 25))
 
+        next_url: str | None = (
+            self.build_path_paginated_url(base_cat, 1)
+            if path_style
+            else self.build_paginated_url(base_cat, 1)
+        )
+
         for page in range(1, limit_pages + 1):
-            url = self.build_paginated_url(base_cat, page)
+            if not next_url or next_url in visited_urls:
+                break
+            visited_urls.add(next_url)
             try:
-                html = await self.fetch_text(client, url)
+                html = await self.fetch_text(client, next_url)
             except httpx.HTTPStatusError as exc:
                 if page > 1 and exc.response is not None and exc.response.status_code == 404:
                     break
@@ -271,6 +430,22 @@ class BaseConnector(ABC):
                 new_cnt += 1
             if new_cnt == 0:
                 break
+            if page >= limit_pages:
+                break
+
+            detected_next, has_widget = self.extract_next_page_url(html, next_url, page + 1)
+            if detected_next:
+                next_url = detected_next
+            elif has_widget:
+                # La página tiene paginación visible y no hay link "Siguiente" -> última página alcanzada
+                break
+            else:
+                next_url = (
+                    self.build_path_paginated_url(base_cat, page + 1)
+                    if path_style
+                    else self.build_paginated_url(base_cat, page + 1)
+                )
+
         return combined, pages_fetched
 
     @abstractmethod

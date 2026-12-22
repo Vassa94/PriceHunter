@@ -906,7 +906,7 @@ window.openKitHistory = async (kitId) => {
           focusListingFromPoint(snap);
         },
         plugins: {
-          legend: { labels: { color: "#e6edf7" } },
+          legend: { labels: { color: getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#e6edf7" } },
           tooltip: {
             callbacks: {
               afterLabel: (ctxItem) => {
@@ -920,8 +920,14 @@ window.openKitHistory = async (kitId) => {
           },
         },
         scales: {
-          x: { ticks: { color: "#93a4be" }, grid: { color: "#263450" } },
-          y: { ticks: { color: "#93a4be" }, grid: { color: "#263450" } },
+          x: {
+            ticks: { color: getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a4be" },
+            grid: { color: getComputedStyle(document.documentElement).getPropertyValue("--border-subtle").trim() || "#263450" },
+          },
+          y: {
+            ticks: { color: getComputedStyle(document.documentElement).getPropertyValue("--muted").trim() || "#93a4be" },
+            grid: { color: getComputedStyle(document.documentElement).getPropertyValue("--border-subtle").trim() || "#263450" },
+          },
         },
       },
     });
@@ -1046,15 +1052,19 @@ function renderStoresLists() {
           : ""
       }
       ${
-        s.config_json?.catalog_url
-          ? `<div class="store-meta" style="color:var(--green-text);">Modo Catálogo activo${s.catalog_status ? `: <strong>${s.catalog_status.items_count}</strong> kits (${s.catalog_status.in_stock_count} stock · ${s.catalog_status.pages} pág.) · ${escapeHtml(fmtRelativeTime(s.catalog_status.fetched_at))}` : " (pendiente de cargar)"}</div>`
+        s.slug !== "mercadolibre_ar" && s.catalog_status && s.catalog_status.blocked_until && new Date(s.catalog_status.blocked_until) > new Date()
+          ? `<div class="store-meta" style="color:var(--orange-text);">Enfriamiento anti-bot hasta ${escapeHtml(fmtLocalTime(s.catalog_status.blocked_until))}${s.catalog_status.items_count ? ` · usando ${s.catalog_status.items_count} en caché` : ""}</div>`
+          : s.slug !== "mercadolibre_ar" && s.catalog_status && s.catalog_status.fetched_at
+          ? `<div class="store-meta" style="color:var(--green-text);">Caché global (${s.catalog_status.mode === "catalog_url" ? "catálogo" : s.catalog_status.mode === "woocommerce_api" ? "Store API" : "barrido"}): <strong>${s.catalog_status.items_count}</strong> kits (${s.catalog_status.in_stock_count} stock · ${s.catalog_status.pages} req.) · ${escapeHtml(fmtRelativeTime(s.catalog_status.fetched_at))}</div>`
+          : s.slug !== "mercadolibre_ar" && s.global_sweep_active
+          ? `<div class="store-meta">Barrido global activo · caché pendiente de primera carga</div>`
           : ""
       }
       <div class="store-actions">
         ${
           s.slug === "mercadolibre_ar"
             ? `<button type="button" class="btn btn-sm" onclick="configMercadoLibre(${s.id})"><i data-lucide="key-round" class="ic" aria-hidden="true"></i><span>API ML</span></button>`
-            : `<button type="button" class="btn btn-sm" onclick="configStoreCatalog(${s.id})"><i data-lucide="layers" class="ic" aria-hidden="true"></i><span>${s.config_json?.catalog_url ? "Catálogo ✓" : "Catálogo"}</span></button>`
+            : `<button type="button" class="btn btn-sm" onclick="configStoreCatalog(${s.id})"><i data-lucide="layers" class="ic" aria-hidden="true"></i><span>${s.config_json?.catalog_url ? "Catálogo ✓" : s.global_sweep_active ? "Caché ✓" : "Caché"}</span></button>`
         }
         <button type="button" class="btn btn-sm" onclick="testStore(${s.id})">${err ? "Reintentar" : "Probar"}</button>
         <button type="button" class="btn btn-sm btn-icon btn-danger-ghost" onclick="deleteStore(${s.id})" aria-label="Eliminar ${escapeHtml(s.name)}" title="Eliminar tienda"><i data-lucide="trash-2" class="ic" aria-hidden="true"></i></button>
@@ -1181,23 +1191,35 @@ window.configStoreCatalog = (id) => {
   const cfg = s.config_json || {};
   f.reset();
   f.elements.namedItem("store_id").value = String(id);
+  const gsCb = f.elements.namedItem("global_sweep");
+  if (gsCb) gsCb.checked = cfg.global_sweep !== false;
+  const sqInp = f.elements.namedItem("sweep_queries");
+  if (sqInp) {
+    const curSq = Array.isArray(cfg.sweep_queries) ? cfg.sweep_queries.join(", ") : (cfg.sweep_queries || "");
+    sqInp.value = curSq;
+    sqInp.placeholder = `Preset: ${(s.default_sweep_queries || ["gundam"]).join(", ")}`;
+  }
   f.elements.namedItem("catalog_url").value = cfg.catalog_url || "";
-  f.elements.namedItem("catalog_max_pages").value = cfg.catalog_max_pages || 8;
-  f.elements.namedItem("catalog_cache_hours").value = cfg.catalog_cache_hours || 4;
-  document.getElementById("modal-store-catalog-title").textContent = `Catálogo · ${s.name}`;
+  f.elements.namedItem("catalog_max_pages").value = cfg.catalog_max_pages || 6;
+  f.elements.namedItem("catalog_cache_hours").value = cfg.catalog_cache_hours || s.default_cache_hours || 6;
+  document.getElementById("modal-store-catalog-title").textContent = `Caché global · ${s.name}`;
   const badge = document.getElementById("store-catalog-badge");
   if (cfg.catalog_url) {
-    badge.textContent = "Catálogo activo";
+    badge.textContent = "Catálogo completo";
     badge.className = "badge badge-import";
+  } else if (cfg.global_sweep !== false) {
+    badge.textContent = "Barrido global";
+    badge.className = "badge badge-local";
   } else {
-    badge.textContent = "Búsqueda por kit";
+    badge.textContent = "Consulta por kit";
     badge.className = "badge badge-muted";
   }
   const info = document.getElementById("store-catalog-cache-info");
   if (s.catalog_status && s.catalog_status.fetched_at) {
-    info.textContent = `Última carga: ${s.catalog_status.items_count} productos (${s.catalog_status.in_stock_count} en stock, ${s.catalog_status.pages} páginas) · ${fmtRelativeTime(s.catalog_status.fetched_at)}.`;
+    const modeLbl = s.catalog_status.mode === "catalog_url" ? "Catálogo" : s.catalog_status.mode === "woocommerce_api" ? "WooCommerce API" : "Barrido global";
+    info.textContent = `Última carga (${modeLbl}): ${s.catalog_status.items_count} productos (${s.catalog_status.in_stock_count} en stock, ${s.catalog_status.pages} req.) · ${fmtRelativeTime(s.catalog_status.fetched_at)}.`;
   } else {
-    info.textContent = "Sin caché de catálogo todavía.";
+    info.textContent = "Sin caché todavía. Se poblará automáticamente en el próximo escaneo o tocando Refrescar caché.";
   }
   document.getElementById("modal-store-catalog").showModal();
 };
@@ -1639,8 +1661,43 @@ async function loadRuns() {
   return cachedRuns;
 }
 
+// --- Theme Toggle (Dark Hangar / Light RX-78 Ver.Ka) ---
+function applyTheme(theme) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem("pricehunter_theme", next);
+  } catch (_) {}
+  const btn = document.getElementById("btn-theme-toggle");
+  if (btn) {
+    btn.innerHTML = `<i data-lucide="${next === "dark" ? "sun" : "moon"}" class="ic" aria-hidden="true"></i>`;
+    btn.title = next === "dark" ? "Cambiar a modo Claro (RX-78 Ver.Ka)" : "Cambiar a modo Oscuro (Hangar HUD)";
+    refreshIcons();
+  }
+  if (historyChart) {
+    const cs = getComputedStyle(document.documentElement);
+    const txt = cs.getPropertyValue("--text").trim() || "#e6edf7";
+    const mut = cs.getPropertyValue("--muted").trim() || "#93a4be";
+    const grd = cs.getPropertyValue("--border-subtle").trim() || "#263450";
+    historyChart.options.plugins.legend.labels.color = txt;
+    historyChart.options.scales.x.ticks.color = mut;
+    historyChart.options.scales.x.grid.color = grd;
+    historyChart.options.scales.y.ticks.color = mut;
+    historyChart.options.scales.y.grid.color = grd;
+    historyChart.update();
+  }
+}
+
 // --- Bootstrap ---
 document.addEventListener("DOMContentLoaded", async () => {
+  applyTheme(document.documentElement.dataset.theme || "dark");
+  const themeBtn = document.getElementById("btn-theme-toggle");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+      applyTheme(cur === "light" ? "dark" : "light");
+    });
+  }
   refreshIcons();
   initTabs();
   cachedAdapters = await api("/api/adapters");
@@ -1715,22 +1772,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     loadOverview();
   });
 
-  document.getElementById("discover-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const q = document.getElementById("discover-query").value.trim();
-    if (!q) return;
+  async function runDiscover(q, punctualFallback = false) {
     const btn = document.getElementById("btn-discover");
     const out = document.getElementById("discover-results");
     btn.disabled = true;
-    btn.textContent = "Buscando...";
+    btn.textContent = punctualFallback ? "Desambiguando..." : "Buscando...";
     out.classList.remove("hidden");
-    out.innerHTML = `<p class="muted">Consultando MSRP oficial Bandai, estimando caja y buscando en todas las tiendas activas para <strong>${escapeHtml(q)}</strong>...</p>`;
+    out.innerHTML = `<p class="muted">${punctualFallback ? "Consultando puntualmente las tiendas que no tenían coincidencia en caché global para" : "Consultando MSRP oficial Bandai y cruzando caché global de todas las tiendas activas para"} <strong>${escapeHtml(q)}</strong>...</p>`;
     try {
-      const data = await api("/api/discover", { method: "POST", body: JSON.stringify({ query: q }) });
+      const data = await api("/api/discover", {
+        method: "POST",
+        body: JSON.stringify({ query: q, punctual_fallback: punctualFallback }),
+      });
       window.__lastDiscover = data;
       const msrpHtml = data.official_msrp
         ? `<span class="badge badge-shop">MSRP Oficial: ${fmtJPY(data.official_msrp.msrp_jpy)}</span>`
         : `<span class="badge badge-muted">MSRP oficial no encontrado</span>`;
+      const cacheBadge = `<span class="badge badge-local">Caché: ${data.cache_stores_used ?? 0} tiendas · Puntuales: ${data.punctual_queries_made ?? 0}</span>`;
       const qp = data.query_plan;
       const planHtml = qp
         ? `<div style="margin-top:0.45rem;"><strong>${escapeHtml(qp.official_name || data.query)}</strong> ${qp.mold_year ? `<span class="badge badge-muted">${qp.mold_year}</span>` : ""} ${qp.selection_reason ? `<span class="muted">— ${escapeHtml(qp.selection_reason)}</span>` : ""}</div>
@@ -1752,14 +1810,29 @@ document.addEventListener("DOMContentLoaded", async () => {
             )
             .join("") +
           `</tbody></table></div>`
-        : `<p class="muted" style="margin-top:0.75rem;">No se encontraron coincidencias válidas en stock en las tiendas activas para "${escapeHtml(q)}".</p>`;
-      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}</div><div class="row-actions"><button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
+        : `<p class="muted" style="margin-top:0.75rem;">No se encontraron coincidencias válidas en stock en la caché global para "${escapeHtml(q)}"${data.can_punctual_disambiguate ? ". Si es un modelo específico/raro, tocá <strong>Desambiguar en vivo</strong> para consultar puntualmente las tiendas faltantes." : "."}</p>`;
+      const disambBtn = data.can_punctual_disambiguate
+        ? `<button type="button" class="btn btn-sm" onclick="runDiscoverPunctual()" title="Consulta puntual solo en las ${data.missing_stores_count} tiendas donde el barrido global no trajo coincidencias">Desambiguar en vivo (${data.missing_stores_count})</button>`
+        : "";
+      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} ${cacheBadge} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}</div><div class="row-actions">${disambBtn}<button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
     } catch (err) {
       out.innerHTML = `<p style="color:var(--red-text);">Error buscando: ${escapeHtml(err.message)}</p>`;
     } finally {
       btn.disabled = false;
       btn.textContent = "Buscar precios";
     }
+  }
+
+  window.runDiscoverPunctual = () => {
+    const q = document.getElementById("discover-query").value.trim() || window.__lastDiscover?.query || "";
+    if (q) runDiscover(q, true);
+  };
+
+  document.getElementById("discover-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = document.getElementById("discover-query").value.trim();
+    if (!q) return;
+    await runDiscover(q, false);
   });
 
   window.addLastDiscoverToWatchlist = async () => {
@@ -2007,23 +2080,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     const fd = new FormData(formEl);
     const storeId = Number(fd.get("store_id"));
     const catalogUrl = String(fd.get("catalog_url") || "").trim();
+    const globalSweep = fd.get("global_sweep") === "on";
+    const sweepQueries = String(fd.get("sweep_queries") || "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
     const cfg = {
+      global_sweep: globalSweep,
+      sweep_queries: sweepQueries,
       catalog_url: catalogUrl,
-      catalog_max_pages: Math.max(1, Math.min(25, Number(fd.get("catalog_max_pages") || 8))),
-      catalog_cache_hours: Math.max(1, Math.min(72, Number(fd.get("catalog_cache_hours") || 4))),
+      catalog_max_pages: Math.max(1, Math.min(25, Number(fd.get("catalog_max_pages") || 6))),
+      catalog_cache_hours: Math.max(1, Math.min(168, Number(fd.get("catalog_cache_hours") || 6))),
     };
     await api(`/api/stores/${storeId}`, {
       method: "PATCH",
       body: JSON.stringify({ config_json: cfg }),
     });
-    return { storeId, catalogUrl };
+    return { storeId, catalogUrl, globalSweep };
   }
 
   document.getElementById("form-store-catalog").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const { catalogUrl } = await saveStoreCatalogModal(e.target);
+    const { catalogUrl, globalSweep } = await saveStoreCatalogModal(e.target);
     document.getElementById("modal-store-catalog").close();
-    toast(catalogUrl ? "Modo Catálogo guardado" : "Catálogo limpiado (vuelve a búsqueda por kit)");
+    toast(catalogUrl ? "Catálogo completo guardado" : globalSweep ? "Barrido global + caché guardado" : "Modo consulta por kit activado");
     loadStores();
   });
 
@@ -2031,26 +2111,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     const form = document.getElementById("form-store-catalog");
     const btn = document.getElementById("btn-store-catalog-refresh");
     btn.disabled = true;
-    btn.textContent = "Cargando catálogo...";
+    btn.textContent = "Refrescando caché...";
     try {
-      const { storeId, catalogUrl } = await saveStoreCatalogModal(form);
-      if (!catalogUrl) {
-        toast("Pegá primero la URL del catálogo Gundam de esta tienda.");
+      const { storeId, catalogUrl, globalSweep } = await saveStoreCatalogModal(form);
+      if (!catalogUrl && !globalSweep) {
+        toast("Activá el Barrido Global o pegá una URL de catálogo antes de refrescar.");
         return;
       }
       const r = await api(`/api/stores/${storeId}/catalog/refresh`, { method: "POST" });
       if (r.ok) {
         await api(`/api/scan?store_id=${storeId}`, { method: "POST" });
-        toast(`Catálogo cargado: ${r.items_count} productos (${r.in_stock_count} stock, ${r.pages} pág.). Cruzando Watchlist...`);
+        toast(`Caché cargada: ${r.items_count} productos (${r.in_stock_count} stock, ${r.pages} req.). Cruzando Watchlist...`);
         document.getElementById("modal-store-catalog").close();
         loadStores();
         setTimeout(loadOverview, 2500);
       } else {
-        toast(`Error cargando catálogo: ${r.error}`);
+        toast(`Error cargando caché: ${r.error}`);
       }
     } finally {
       btn.disabled = false;
-      btn.textContent = "Cargar catálogo y cruzar ahora";
+      btn.textContent = "Refrescar caché y cruzar ahora";
     }
   });
 

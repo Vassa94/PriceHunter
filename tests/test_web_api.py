@@ -643,3 +643,282 @@ async def test_ml_filter_url_parser_and_serpapi_pagination(tmp_path: Path):
     assert len(combined) == 41
     assert r1.call_count == 1 and r2.call_count == 1
     assert "PriceRange%3A40000ARS-0ARS" in str(r1.calls[0].request.url) or "PriceRange:40000ARS-0ARS" in str(r1.calls[0].request.url)
+
+
+async def test_global_sweep_default_bilingual_matching_cooldown_and_punctual_disambiguation(tmp_path: Path):
+    import json
+    import httpx
+    import respx
+    from pricehunter.connectors.ar_stores import MercadoLibreARConnector
+    from pricehunter.db.database import Database
+    from pricehunter.db.models import RawListing
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.scanner import ScanService
+
+    # 1. Matching bilingüe (JP katakana/kanji) en caché global
+    jp_catalog = [
+        RawListing(
+            external_id="m_tall",
+            title="RG 1/144 トールギス EW 未組立 バンダイ",
+            url="https://jp.mercari.com/item/m_tall",
+            price_original=3080,
+            currency="JPY",
+            in_stock=True,
+        ),
+        RawListing(
+            external_id="m_ij",
+            title="HGCE 1/144 イモータルジャスティスガンダム 新品",
+            url="https://jp.mercari.com/item/m_ij",
+            price_original=1800,
+            currency="JPY",
+            in_stock=True,
+        ),
+    ]
+    tall_kit = {
+        "name": "RG 1/144 Tallgeese EW",
+        "grade": "RG",
+        "queries_jp": ["RG 1/144 トールギス EW"],
+        "required_keywords": ["tallgeese", "rg"],
+    }
+    hits_jp = MercadoLibreARConnector.match_catalog_for_kit(jp_catalog, tall_kit, query_ar="RG Tallgeese")
+    assert len(hits_jp) == 1 and hits_jp[0].external_id == "m_tall"
+
+    # 2. Barrido global por defecto en WooCommerce (1 sola llamada JSON para toda la Watchlist) + 0 HTTP en 2da corrida
+    db = Database(tmp_path / "global_sweep.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        conn.execute("UPDATE stores SET enabled = 0")
+        conn.execute("UPDATE stores SET enabled = 1 WHERE slug IN ('gunpla_ar', 'amazon_jp')")
+        gunpla_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+        amazon_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'amazon_jp'").fetchone())
+
+    wc_payload = [
+        {
+            "id": 501,
+            "name": "RG 1/144 Gundam Epyon Bandai",
+            "permalink": "https://gunpla.com.ar/producto/rg-epyon/",
+            "prices": {"price": "15500000", "currency_minor_unit": 2},
+            "is_in_stock": True,
+            "images": [],
+        },
+        {
+            "id": 502,
+            "name": "RG 1/144 God Gundam Bandai",
+            "permalink": "https://gunpla.com.ar/producto/rg-god/",
+            "prices": {"price": "12500000", "currency_minor_unit": 2},
+            "is_in_stock": True,
+            "images": [],
+        },
+    ]
+
+    scanner = ScanService(db)
+    # Sembrar 1 ítem previo en caché de Amazon JP para comprobar stale-while-error ante HTTP 503
+    scanner._save_store_catalog_cache(
+        int(amazon_store["id"]),
+        {
+            "fetched_at": "2025-01-01T00:00:00+00:00",
+            "mode": "global_sweep",
+            "catalog_url": "",
+            "queries": ["BANDAI SPIRITS RG 1/144", "BANDAI SPIRITS HG 1/144"],
+            "is_complete": False,
+            "items_count": 1,
+            "in_stock_count": 1,
+            "items": [
+                RawListing(
+                    external_id="B0EPYON",
+                    title="BANDAI SPIRITS RG 1/144 Gundam Epyon",
+                    url="https://www.amazon.co.jp/dp/B0EPYON",
+                    price_original=4620,
+                    currency="JPY",
+                    in_stock=True,
+                ).model_dump()
+            ],
+        },
+    )
+
+    with respx.mock(assert_all_called=False) as mock:
+        r_wc = mock.get("https://gunpla.com.ar/wp-json/wc/store/v1/products").mock(
+            return_value=httpx.Response(200, json=wc_payload)
+        )
+        r_amz = mock.get(url__regex=r"https://www\.amazon\.co\.jp/.*").mock(
+            return_value=httpx.Response(503, text="Service Unavailable")
+        )
+        # Mockear FX para evitar red real
+        mock.get(url__regex=r"https://(open\.er-api\.com|dolarapi\.com)/.*").mock(
+            return_value=httpx.Response(500)
+        )
+
+        # Reducir delay en test unitario
+        from pricehunter.connectors.jp_stores import AmazonJPConnector
+
+        prev_delay = AmazonJPConnector.rate_limit_delay
+        AmazonJPConnector.rate_limit_delay = 0.0
+        try:
+            res1 = await scanner.run_scan(trigger="manual")
+            # 2da corrida: Gunpla AR usa caché vigente (0 HTTP) y Amazon JP respeta cooldown 503 (0 HTTP)
+            res2 = await scanner.run_scan(trigger="manual")
+        finally:
+            AmazonJPConnector.rate_limit_delay = prev_delay
+
+    assert r_wc.call_count == 1  # 1 sola llamada global para TODOS los kits (no 7!)
+    assert r_amz.call_count == 1  # Se detuvo al primer 503 y entró en enfriamiento 2h (no 7 reintentos!)
+    assert res1["stores_queried"] == 1
+    assert res2["stores_queried"] == 0
+
+    # El ítem previo en caché de Amazon JP se preservó pese al 503 (stale-while-error)
+    amz_cache = scanner._load_store_catalog_cache(int(amazon_store["id"]))
+    assert amz_cache.get("blocked_until")
+    assert len(amz_cache.get("items") or []) == 1
+
+    # 3. Desambiguación puntual bajo demanda en discover_query:
+    # Desactivar cooldown de Amazon JP y limpiar su caché para probar punctual_fallback=False vs True
+    with db.connect() as conn:
+        conn.execute("UPDATE stores SET enabled = 0")
+        conn.execute("UPDATE stores SET enabled = 1 WHERE slug = 'amazon_jp'")
+    scanner._save_store_catalog_cache(
+        int(amazon_store["id"]),
+        {
+            "fetched_at": "2026-12-22T20:00:00+00:00",
+            "mode": "global_sweep",
+            "catalog_url": "",
+            "queries": ["BANDAI SPIRITS RG 1/144", "BANDAI SPIRITS HG 1/144"],
+            "is_complete": False,
+            "blocked_until": "",
+            "items_count": 1,
+            "in_stock_count": 1,
+            "items": [
+                RawListing(
+                    external_id="B0OTHER",
+                    title="BANDAI SPIRITS RG 1/144 Sazabi",
+                    url="https://www.amazon.co.jp/dp/B0OTHER",
+                    price_original=4950,
+                    currency="JPY",
+                    in_stock=True,
+                ).model_dump()
+            ],
+        },
+    )
+
+    amz_punctual_html = """
+    <div data-component-type="s-search-result" data-asin="B0GURREN">
+      <h2><a href="/dp/B0GURREN">PLAIOBOT Tengen Toppa Gurren Lagann Model Kit</a></h2>
+      <span class="a-price"><span class="a-offscreen">¥5,500</span></span>
+    </div>
+    """
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(url__regex=r"https://(bandai-hobby\.net|global\.bandai-hobby\.net)/.*").mock(
+            return_value=httpx.Response(404)
+        )
+        r_punctual = mock.get(url__regex=r"https://www\.amazon\.co\.jp/.*").mock(
+            return_value=httpx.Response(200, text=amz_punctual_html)
+        )
+        prev_delay = AmazonJPConnector.rate_limit_delay
+        AmazonJPConnector.rate_limit_delay = 0.0
+        try:
+            d_cache_only = await scanner.discover_query("PLAIOBOT Gurren Lagann", punctual_fallback=False)
+            assert d_cache_only["punctual_queries_made"] == 0
+            assert d_cache_only["can_punctual_disambiguate"] is True
+            assert r_punctual.call_count == 0
+
+            d_punctual = await scanner.discover_query("PLAIOBOT Gurren Lagann", punctual_fallback=True)
+            assert d_punctual["punctual_queries_made"] == 1
+            assert r_punctual.call_count == 1
+            assert len(d_punctual["results"]) == 1
+            assert d_punctual["results"][0]["external_id"] == "B0GURREN"
+        finally:
+            AmazonJPConnector.rate_limit_delay = prev_delay
+
+
+async def test_woocommerce_path_pagination_and_dynamic_next_link():
+    import httpx
+    import respx
+    from pricehunter.connectors.ar_stores import WooCommerceConnector
+
+    conn = WooCommerceConnector(
+        {
+            "slug": "gunpla_ar",
+            "name": "Gunpla AR",
+            "region": "AR",
+            "currency": "ARS",
+            "base_url": "https://gunpla.com.ar",
+            "config_json": "{}",
+        }
+    )
+    conn.rate_limit_delay = 0.0
+
+    # Incluso si el usuario pega la URL de la página 2, normaliza a página 1 y preserva query params
+    pasted = "https://gunpla.com.ar/product-category/gunpla/page/2/?orderby=price&product_tag=disponible&disponibles=1"
+    assert (
+        conn.build_path_paginated_url(pasted, 1)
+        == "https://gunpla.com.ar/product-category/gunpla/?orderby=price&product_tag=disponible&disponibles=1"
+    )
+    assert (
+        conn.build_path_paginated_url(pasted, 3)
+        == "https://gunpla.com.ar/product-category/gunpla/page/3/?orderby=price&product_tag=disponible&disponibles=1"
+    )
+
+    p1_html = """
+    <ul>
+      <li class="product">
+        <a class="woocommerce-LoopProduct-link" href="/producto/hg-aerial/">
+          <h2 class="woocommerce-loop-product__title">HG 1/144 Gundam Aerial</h2>
+        </a>
+        <span class="price"><span class="amount">$62.000</span></span>
+      </li>
+    </ul>
+    <nav class="woocommerce-pagination">
+      <a class="next page-numbers" href="https://gunpla.com.ar/product-category/gunpla/page/2/?orderby=price&amp;product_tag=disponible&amp;disponibles=1">→</a>
+    </nav>
+    """
+    p2_html = """
+    <ul>
+      <li class="product">
+        <a class="woocommerce-LoopProduct-link" href="/producto/rg-epyon/">
+          <h2 class="woocommerce-loop-product__title">RG 1/144 Gundam Epyon</h2>
+        </a>
+        <span class="price"><span class="amount">$148.000</span></span>
+      </li>
+    </ul>
+    <nav class="woocommerce-pagination">
+      <a class="next page-numbers" href="https://gunpla.com.ar/product-category/gunpla/page/3/?orderby=price&amp;product_tag=disponible&amp;disponibles=1">→</a>
+    </nav>
+    """
+    p3_html = """
+    <ul>
+      <li class="product">
+        <a class="woocommerce-LoopProduct-link" href="/producto/rg-sazabi/">
+          <h2 class="woocommerce-loop-product__title">RG 1/144 MSN-04 Sazabi</h2>
+        </a>
+        <span class="price"><span class="amount">$165.000</span></span>
+      </li>
+    </ul>
+    <nav class="woocommerce-pagination">
+      <span class="page-numbers current">3</span>
+    </nav>
+    """
+
+    with respx.mock(assert_all_called=False) as mock:
+        r3 = mock.get(
+            "https://gunpla.com.ar/product-category/gunpla/page/3/",
+            params={"orderby": "price", "product_tag": "disponible", "disponibles": "1"},
+        ).mock(return_value=httpx.Response(200, text=p3_html))
+        r2 = mock.get(
+            "https://gunpla.com.ar/product-category/gunpla/page/2/",
+            params={"orderby": "price", "product_tag": "disponible", "disponibles": "1"},
+        ).mock(return_value=httpx.Response(200, text=p2_html))
+        r1 = mock.get(
+            "https://gunpla.com.ar/product-category/gunpla/",
+            params={"orderby": "price", "product_tag": "disponible", "disponibles": "1"},
+        ).mock(return_value=httpx.Response(200, text=p1_html))
+
+        async with httpx.AsyncClient() as client:
+            items, pages = await conn.fetch_catalog(client, catalog_url=pasted, max_pages=6)
+
+    assert pages == 3
+    assert len(items) == 3
+    assert r1.call_count == 1 and r2.call_count == 1 and r3.call_count == 1
+    assert [it.title for it in items] == [
+        "HG 1/144 Gundam Aerial",
+        "RG 1/144 Gundam Epyon",
+        "RG 1/144 MSN-04 Sazabi",
+    ]

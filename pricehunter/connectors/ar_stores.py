@@ -35,6 +35,30 @@ _ML_GENERIC_TOKENS = {
 }
 
 
+_JP_GENERIC_TOKENS = {
+    "ガンプラ", "ガンダム", "バンダイ", "プラモデル", "バンダイスピリッツ",
+    "未組立", "新品", "未開封", "機動戦士", "機動戦士ガンダム",
+}
+
+
+def _extract_jp_subject_tokens(texts: list[str]) -> list[str]:
+    """Extrae tokens distintivos en japonés (katakana/kanji) desde queries_jp o keywords."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for txt in texts:
+        for chunk in re.findall(r"[\u3040-\u30ff\u4e00-\u9fffー・]+", str(txt or "")):
+            cleaned = chunk.strip("・")
+            for sub in cleaned.split("・"):
+                sub = sub.strip()
+                # Quitar sufijo genérico ガンダム si el token es compuesto (ej. イモータルジャスティスガンダム -> イモータルジャスティス)
+                if len(sub) > 5 and sub.endswith("ガンダム"):
+                    sub = sub[: -len("ガンダム")]
+                if len(sub) >= 2 and sub not in _JP_GENERIC_TOKENS and sub not in seen:
+                    seen.add(sub)
+                    tokens.append(sub)
+    return tokens
+
+
 class MercadoLibreARConnector(BaseConnector):
     """Busca en Mercado Libre Argentina vía SerpApi (engine=mercado_libre), Apify o API/HTML fallback.
 
@@ -378,25 +402,38 @@ class MercadoLibreARConnector(BaseConnector):
         query_ar: str = "",
         max_results: int = 12,
     ) -> list[RawListing]:
-        """Cruza en local el catálogo barrido de ML contra un kit específico (0 llamadas API)."""
+        """Cruza en local cualquier catálogo/barrido cacheado (AR o JP) contra un kit específico (0 llamadas HTTP)."""
         if not catalog:
             return []
 
         kit_name = str(kit.get("name") or "")
         grade = str(kit.get("grade") or "").strip().lower()
-        req_kw = kit.get("required_keywords") or []
-        if isinstance(req_kw, str):
-            try:
-                req_kw = json.loads(req_kw)
-            except Exception:
-                req_kw = []
 
-        # Extraer tokens distintivos del sujeto del kit (ej: "tallgeese", "immortal"+"justice", "sazabi", "rx-78-2")
-        source_text = query_ar or kit_name
+        def _as_list(val: object) -> list[str]:
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()]
+            if isinstance(val, str) and val.strip():
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, list):
+                        return [str(x).strip() for x in parsed if str(x).strip()]
+                except Exception:
+                    return [x.strip() for x in val.split(",") if x.strip()]
+            return []
+
+        req_kw = _as_list(kit.get("required_keywords"))
+        queries_jp = _as_list(kit.get("queries_jp"))
+        queries_en = _as_list(kit.get("queries_en"))
+
+        # Extraer tokens distintivos latinos (ej: "tallgeese", "immortal"+"justice", "sazabi", "rx-78-2")
+        source_text = query_ar or (queries_en[0] if queries_en else kit_name)
         raw_tokens = [t for t in _norm_ml_text(source_text).split() if len(t) >= 2]
         subject_tokens = [t for t in raw_tokens if t not in _ML_GENERIC_TOKENS]
         if not subject_tokens:
             subject_tokens = [t for t in _norm_ml_text(kit_name).split() if len(t) >= 2 and t not in _ML_GENERIC_TOKENS]
+
+        # Tokens en japonés (katakana/kanji) para cruzar títulos de Mercari JP, Suruga-ya, Amazon JP, JDirect
+        jp_tokens = _extract_jp_subject_tokens(queries_jp + req_kw)
 
         # Si el kit tiene un código modelo (ej. rx-78-2, ms-06s, msn-04ff), permitir match por código O nombre
         code_tokens = [t for t in _norm_ml_text(kit_name).split() if re.search(r"[a-z]+\-\d+", t)]
@@ -411,7 +448,8 @@ class MercadoLibreARConnector(BaseConnector):
         for item in catalog:
             if not item.in_stock:
                 continue
-            title_norm = _norm_ml_text(item.title)
+            raw_title = str(item.title or "")
+            title_norm = _norm_ml_text(raw_title)
             title_words = set(title_norm.split())
 
             # Reconocer sub-grados de HG (HGUC, HGCE, HGAC, HGBF, HGIBO, HGTWFM) como HG
@@ -431,6 +469,9 @@ class MercadoLibreARConnector(BaseConnector):
             matched = False
             score = 0
             if subject_tokens and all(tok in title_norm for tok in subject_tokens):
+                matched = True
+                score += 10
+            elif jp_tokens and all(jt in raw_title for jt in jp_tokens):
                 matched = True
                 score += 10
             elif code_tokens and any(ct in title_norm for ct in code_tokens):
@@ -739,6 +780,9 @@ class MercadoLibreARConnector(BaseConnector):
 class TiendanubeConnector(BaseConnector):
     """Adaptador genérico para cualquier tienda argentina en Tiendanube (Toyz, Gemu, Blinktrashh, Yokai, etc.)."""
 
+    DEFAULT_SWEEP_QUERIES = ("gundam", "bandai")
+    default_cache_hours = 6.0
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (
             self.search_url_template.format(query=quote_plus(query))
@@ -747,6 +791,54 @@ class TiendanubeConnector(BaseConnector):
         )
         html = await self.fetch_text(client, url)
         return self.parse_html(html, max_results=max_results)
+
+    async def fetch_global_catalog(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        max_pages: int = 8,
+    ) -> tuple[list[RawListing], int, str, bool]:
+        """Barrido global paginado Tiendanube (por catalog_url o búsqueda amplia paginada)."""
+        cat_url = self.get_catalog_url()
+        if cat_url:
+            items, pages = await self.fetch_catalog(client, catalog_url=cat_url, max_pages=max_pages)
+            return items, pages, "catalog_url", True
+
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        total_pages = 0
+        per_q_pages = max(1, min(int(max_pages or 4), 5))
+        all_exhausted = True
+        last_exc: Exception | None = None
+
+        for q in self.get_sweep_queries():
+            q_url = (
+                self.search_url_template.format(query=quote_plus(q))
+                if self.search_url_template
+                else f"{self.base_url}/search/?q={quote_plus(q)}"
+            )
+            try:
+                batch, pages = await self.fetch_catalog(client, catalog_url=q_url, max_pages=per_q_pages)
+                total_pages += pages
+                if pages >= per_q_pages:
+                    all_exhausted = False
+            except ConnectorBlockedError:
+                if combined:
+                    break
+                raise
+            except Exception as exc:
+                last_exc = exc
+                all_exhausted = False
+                continue
+            for it in batch:
+                if it.external_id in seen:
+                    continue
+                seen.add(it.external_id)
+                combined.append(it)
+
+        if not combined and last_exc is not None:
+            raise last_exc
+        return combined, max(1, total_pages), "global_sweep", all_exhausted
 
     async def fetch_catalog(
         self,
@@ -845,6 +937,60 @@ class TiendanubeConnector(BaseConnector):
 class WooCommerceConnector(BaseConnector):
     """Adaptador genérico para tiendas WooCommerce argentinas (ej. gunpla.com.ar)."""
 
+    DEFAULT_SWEEP_QUERIES = ("gundam", "bandai")
+    default_cache_hours = 6.0
+    uses_path_pagination = True
+
+    async def fetch_global_catalog(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        max_pages: int = 8,
+    ) -> tuple[list[RawListing], int, str, bool]:
+        """Usa WooCommerce Store API paginada (100/pág) para bajar todo el catálogo en 1-3 requests."""
+        cat_url = self.get_catalog_url()
+        if cat_url:
+            items, pages = await self.fetch_catalog(client, catalog_url=cat_url, max_pages=max_pages)
+            return items, pages, "catalog_url", True
+
+        combined: list[RawListing] = []
+        seen: set[str] = set()
+        pages_fetched = 0
+        limit_pages = max(1, min(int(max_pages or 6), 10))
+        reached_end = False
+
+        for page in range(1, limit_pages + 1):
+            api_url = f"{self.base_url}/wp-json/wc/store/v1/products?per_page=100&page={page}"
+            try:
+                resp = await client.get(
+                    api_url,
+                    headers={"User-Agent": "PriceHunter/0.1", "Accept": "application/json"},
+                    timeout=self.timeout_seconds,
+                )
+                if resp.status_code != 200:
+                    break
+                payload = resp.json()
+                if not isinstance(payload, list):
+                    break
+            except Exception:
+                break
+
+            pages_fetched += 1
+            parsed = self.parse_store_api(payload, max_results=120)
+            for it in parsed:
+                if it.external_id in seen:
+                    continue
+                seen.add(it.external_id)
+                combined.append(it)
+            if len(payload) < 100:
+                reached_end = True
+                break
+
+        if combined:
+            return combined, pages_fetched, "woocommerce_api", reached_end
+
+        return await super().fetch_global_catalog(client, max_pages=max_pages)
+
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         # 1. Intentar WooCommerce Store API pública (/wp-json/wc/store/v1/products)
         api_url = f"{self.base_url}/wp-json/wc/store/v1/products?search={quote_plus(query)}&per_page={max_results}"
@@ -910,8 +1056,12 @@ class WooCommerceConnector(BaseConnector):
             link_el = card.select_one("a.woocommerce-LoopProduct-link, .woocommerce-loop-product__title a, h2 a, a[href*='/producto/'], a[href*='/product/']")
             if not link_el:
                 continue
-            title_el = card.select_one(".woocommerce-loop-product__title, .product-title, h2")
+            title_el = card.select_one(
+                ".woocommerce-loop-product__title, .product-title, .wc-block-grid__product-title, h2, h3"
+            )
             title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
+            title = re.sub(r"\s*\$\s*[\d.,]+.*$", "", title).strip()
+            title = re.sub(r"\s*(?:agregar al carrito|añadir al carrito|leer más|ver opciones)\s*$", "", title, flags=re.I).strip()
             href = self.resolve_url(link_el.get("href", ""))
             # Si hay oferta (<ins>), priorizar el precio rebajado
             price_el = card.select_one(".price ins .amount, .price .amount, .price")
@@ -941,6 +1091,11 @@ class WooCommerceConnector(BaseConnector):
 
 class ShopifyConnector(BaseConnector):
     """Adaptador genérico para cualquier tienda Shopify en ARS, USD o JPY (AR o JP, ej. Solaris Japan)."""
+
+    rate_limit_delay = 0.8
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("RG 1/144 Gundam", "HG 1/144 Gundam", "MG 1/100 Gundam", "Bandai Gunpla")
+    default_sweep_max_results = 10
 
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         api_url = (
@@ -988,6 +1143,10 @@ class ShopifyConnector(BaseConnector):
 
 class GenericJsonLdConnector(BaseConnector):
     """Adaptador universal basado en Schema.org JSON-LD + heurística HTML (útil para Wix / sitios a medida)."""
+
+    rate_limit_delay = 0.8
+    default_cache_hours = 6.0
+    DEFAULT_SWEEP_QUERIES = ("gundam", "bandai")
 
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         url = (

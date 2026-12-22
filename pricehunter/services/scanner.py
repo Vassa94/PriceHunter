@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -130,67 +130,113 @@ class ScanService:
         proxy_name: str,
         *,
         force_refresh: bool = False,
+        min_refresh_age_hours: float = 0.0,
     ) -> tuple[list[RawListing], str | None, bool, int]:
-        """Descarga el catálogo completo paginado de una tienda con catalog_url y lo cachea en SQLite."""
+        """Obtiene el catálogo/barrido global cacheado de una tienda o lo refresca en 1 sola pasada."""
         connector = get_connector(store, proxy_name=proxy_name)
-        catalog_url = connector.get_catalog_url()
-        if not catalog_url:
+        if not connector.is_global_sweep_enabled():
             return [], None, False, 0
 
         s_id = int(store["id"])
-        max_pages = max(1, min(int(connector.config.get("catalog_max_pages") or 8), 25))
-        cache_hours = max(0.5, float(connector.config.get("catalog_cache_hours") or 4.0))
+        catalog_url = connector.get_catalog_url()
+        sweep_queries = connector.get_sweep_queries()
+        max_pages = max(1, min(int(connector.config.get("catalog_max_pages") or 6), 25))
+        cache_hours = connector.get_cache_hours()
+        now_dt = datetime.now(timezone.utc)
 
         cached = self._load_store_catalog_cache(s_id)
-        if not force_refresh and cached.get("fetched_at") and cached.get("items") is not None:
-            if cached.get("catalog_url") == catalog_url:
+        cached_items = [RawListing(**x) for x in cached.get("items") or []] if cached.get("items") is not None else []
+
+        # 1. Respetar enfriamiento anti-bot (HTTP 403/429/503) para no insistir ni provocar baneo IP
+        blocked_until_raw = str(cached.get("blocked_until") or "").strip()
+        if not force_refresh and blocked_until_raw:
+            try:
+                blocked_dt = datetime.fromisoformat(blocked_until_raw.replace("Z", "+00:00"))
+                if now_dt < blocked_dt:
+                    mins_left = max(1, int((blocked_dt - now_dt).total_seconds() // 60))
+                    logger.info(
+                        "Caché [%s]: en enfriamiento anti-bot (%dm restantes), reutilizando %d ítems cacheados",
+                        store["slug"],
+                        mins_left,
+                        len(cached_items),
+                    )
+                    if cached_items:
+                        return cached_items, None, True, 0
+                    return [], f"[{store['slug']}] En enfriamiento anti-bot ({mins_left}m restantes)", True, 0
+            except Exception:
+                pass
+
+        # 2. Reutilizar caché global vigente (0 requests HTTP)
+        if cached.get("fetched_at") and cached.get("items") is not None:
+            same_url = str(cached.get("catalog_url") or "") == catalog_url
+            same_queries = bool(catalog_url) or (cached.get("queries") == sweep_queries)
+            if same_url and same_queries:
                 try:
                     fetched_dt = datetime.fromisoformat(str(cached["fetched_at"]).replace("Z", "+00:00"))
-                    age_hours = (datetime.now(timezone.utc) - fetched_dt).total_seconds() / 3600.0
+                    age_hours = (now_dt - fetched_dt).total_seconds() / 3600.0
                 except Exception:
                     age_hours = 9999.0
-                if age_hours < cache_hours:
-                    raw_items = [RawListing(**x) for x in cached.get("items") or []]
+                effective_ttl = min_refresh_age_hours if (force_refresh and min_refresh_age_hours > 0) else cache_hours
+                if (not force_refresh and age_hours < cache_hours) or (force_refresh and min_refresh_age_hours > 0 and age_hours < effective_ttl):
                     logger.info(
-                        "Catálogo [%s]: reutilizando caché de %.1fh (%d productos, 0 HTTP)",
+                        "Catálogo global [%s]: reutilizando caché de %.1fh (%d productos, 0 HTTP)",
                         store["slug"],
                         age_hours,
-                        len(raw_items),
+                        len(cached_items),
                     )
-                    return raw_items, None, True, 0
+                    return cached_items, None, True, 0
 
+        # 3. Refresco global controlado (1 sola pasada secuencial por tienda)
         try:
-            items, pages = await asyncio.wait_for(
-                connector.fetch_catalog(client, catalog_url=catalog_url, max_pages=max_pages),
-                timeout=60.0,
+            items, pages, mode, is_complete = await asyncio.wait_for(
+                connector.fetch_global_catalog(client, max_pages=max_pages),
+                timeout=75.0,
             )
             self._mark_store_status(s_id, "ok", "")
             self._save_store_catalog_cache(
                 s_id,
                 {
                     "fetched_at": utcnow_iso(),
+                    "mode": mode,
                     "catalog_url": catalog_url,
+                    "queries": sweep_queries,
                     "pages": pages,
+                    "is_complete": bool(is_complete),
+                    "blocked_until": "",
                     "items_count": len(items),
                     "in_stock_count": sum(1 for i in items if i.in_stock),
                     "items": [i.model_dump() for i in items],
                 },
             )
             logger.info(
-                "Catálogo [%s]: refrescado OK (%d productos, %d en stock, %d páginas)",
+                "Catálogo global [%s] (%s): refrescado OK (%d productos, %d en stock, %d reqs, completo=%s)",
                 store["slug"],
+                mode,
                 len(items),
                 sum(1 for i in items if i.in_stock),
                 pages,
+                is_complete,
             )
             return items, None, False, pages
         except ConnectorBlockedError as exc:
             self._mark_store_status(s_id, "blocked", str(exc))
-            return [], f"[{store['slug']}] Bloqueo cargando catálogo: {exc}", False, 0
+            cooldown_until = (now_dt + timedelta(hours=2)).isoformat()
+            # Preservar ítems previos (stale-while-error) y registrar enfriamiento de 2h
+            preserved = dict(cached) if cached else {}
+            preserved["blocked_until"] = cooldown_until
+            preserved.setdefault("items", [])
+            self._save_store_catalog_cache(s_id, preserved)
+            err_msg = f"[{store['slug']}] Bloqueo anti-bot (pausa automática 2h): {exc}"
+            if cached_items:
+                logger.warning("%s — usando %d ítems previos en caché", err_msg, len(cached_items))
+                return cached_items, err_msg, True, 0
+            return [], err_msg, False, 0
         except Exception as exc:
             clean_err = str(exc).split("\n")[0][:140]
             self._mark_store_status(s_id, "error", clean_err)
-            return [], f"[{store['slug']}] Error cargando catálogo: {clean_err}", False, 0
+            if cached_items:
+                return cached_items, f"[{store['slug']}] Error refrescando (usando caché previa): {clean_err}", True, 0
+            return [], f"[{store['slug']}] Error cargando catálogo global: {clean_err}", False, 0
 
     async def get_or_refresh_ml_sweep(
         self,
@@ -277,8 +323,9 @@ class ScanService:
         kit_id: int | None = None,
         store_id: int | None = None,
         force_ml_sweep: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Corre un escaneo completo (o filtrado por kit/tienda)."""
+        """Corre un escaneo completo (o filtrado por kit/tienda) priorizando Barrido Global + Caché."""
         if self._scan_lock.locked():
             return {"status": "already_running", "message": "Ya hay un escaneo en ejecución."}
 
@@ -323,12 +370,12 @@ class ScanService:
                 "listings_found": 0,
             }
 
-            sem = asyncio.Semaphore(6)
+            sem = asyncio.Semaphore(4)
             english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify"}
 
             async def _fetch_store(client: httpx.AsyncClient, store: dict[str, Any], query: str):
                 connector = get_connector(store, proxy_name=proxy_name)
-                per_store_timeout = 55.0 if connector.config.get("apify_token") else 14.0
+                per_store_timeout = 55.0 if connector.config.get("apify_token") else 16.0
                 async with sem:
                     try:
                         raw_listings = await asyncio.wait_for(
@@ -336,54 +383,76 @@ class ScanService:
                             timeout=per_store_timeout,
                         )
                         self._mark_store_status(store["id"], "ok", "")
-                        return store, raw_listings, None
+                        return store, raw_listings, None, True
                     except ConnectorBlockedError as exc:
                         self._mark_store_status(store["id"], "blocked", str(exc))
-                        return store, [], f"[{store['slug']}] Bloqueo temporal/anti-bot: {exc}"
+                        return store, [], f"[{store['slug']}] Bloqueo temporal/anti-bot: {exc}", True
                     except Exception as exc:
                         clean_err = str(exc).split("\n")[0][:140]
                         self._mark_store_status(store["id"], "error", clean_err)
-                        return store, [], f"[{store['slug']}] Error buscando '{query}': {clean_err}"
+                        return store, [], f"[{store['slug']}] Error buscando '{query}': {clean_err}", True
 
-            async with httpx.AsyncClient(timeout=14.0) as client:
+            async with httpx.AsyncClient(timeout=18.0) as client:
                 fx = await fetch_and_store_fx(self.db, client=client)
 
-                # Pre-barrido general de Mercado Libre AR + Catálogos completos por tienda (1 sola pasada para toda la Watchlist)
-                ml_sweep_catalogs: dict[int, list[RawListing]] = {}
-                for store in stores:
+                # Fase 1: Barrido Global + Caché por tienda (en paralelo entre tiendas DISTINTAS, secuencial dentro de cada una)
+                store_catalogs: dict[int, list[RawListing]] = {}
+                complete_catalog_stores: set[int] = set()
+                failed_global_stores: set[int] = set()
+                blocked_stores: set[int] = set()
+                sweep_sem = asyncio.Semaphore(4)
+
+                async def _prepare_store_cache(store: dict[str, Any]):
                     s_id = int(store["id"])
-                    if store["adapter"] == "mercadolibre_ar":
-                        conn_ml = get_connector(store, proxy_name=proxy_name)
-                        if isinstance(conn_ml, MercadoLibreARConnector) and conn_ml.is_sweep_enabled():
-                            catalog, sweep_err, from_cache = await self.get_or_refresh_ml_sweep(
+                    async with sweep_sem:
+                        if store["adapter"] == "mercadolibre_ar":
+                            conn_ml = get_connector(store, proxy_name=proxy_name)
+                            if isinstance(conn_ml, MercadoLibreARConnector) and conn_ml.is_sweep_enabled():
+                                catalog, sweep_err, from_cache = await self.get_or_refresh_ml_sweep(
+                                    client,
+                                    store,
+                                    proxy_name,
+                                    force_refresh=(force_ml_sweep or force_refresh),
+                                )
+                                reqs = 0 if from_cache else (len(conn_ml.get_sweep_queries()) * conn_ml.get_sweep_pages())
+                                return s_id, catalog, sweep_err, reqs, False, bool(sweep_err and not catalog)
+                            return s_id, None, None, 0, False, False
+
+                        conn_st = get_connector(store, proxy_name=proxy_name)
+                        if conn_st.is_global_sweep_enabled():
+                            should_force = force_refresh or (trigger == "scheduled")
+                            min_age = 2.0 if (trigger == "scheduled" and not force_refresh) else 0.0
+                            catalog, cat_err, from_cache, pages = await self.get_or_refresh_store_catalog(
                                 client,
                                 store,
                                 proxy_name,
-                                force_refresh=force_ml_sweep,
+                                force_refresh=should_force,
+                                min_refresh_age_hours=min_age,
                             )
-                            if sweep_err:
-                                errors.append(sweep_err)
-                            else:
-                                ml_sweep_catalogs[s_id] = catalog
-                            if not from_cache:
-                                stores_queried += len(conn_ml.get_sweep_queries()) * conn_ml.get_sweep_pages()
-                        continue
+                            cached_meta = self._load_store_catalog_cache(s_id)
+                            is_complete = bool(cached_meta.get("is_complete", bool(conn_st.get_catalog_url())))
+                            is_blocked = bool(cached_meta.get("blocked_until")) or (cat_err and "anti-bot" in cat_err.lower())
+                            reqs = 0 if from_cache else max(1, pages)
+                            return s_id, catalog, cat_err, reqs, is_complete, bool(is_blocked)
+                        return s_id, None, None, 0, False, False
 
-                    conn_st = get_connector(store, proxy_name=proxy_name)
-                    if conn_st.get_catalog_url():
-                        catalog, cat_err, from_cache, pages = await self.get_or_refresh_store_catalog(
-                            client,
-                            store,
-                            proxy_name,
-                            force_refresh=(trigger == "scheduled"),
-                        )
-                        if cat_err:
-                            errors.append(cat_err)
+                self.progress["current_kit"] = "Cargando catálogos globales en caché..."
+                prep_results = await asyncio.gather(*[_prepare_store_cache(s) for s in stores])
+                for s_id, catalog, err_msg, reqs, is_complete, is_blocked in prep_results:
+                    stores_queried += reqs
+                    if err_msg:
+                        errors.append(err_msg)
+                    if is_blocked:
+                        blocked_stores.add(s_id)
+                    if catalog is not None:
+                        if catalog or not err_msg:
+                            store_catalogs[s_id] = catalog
+                            if is_complete:
+                                complete_catalog_stores.add(s_id)
                         else:
-                            ml_sweep_catalogs[s_id] = catalog
-                        if not from_cache:
-                            stores_queried += max(1, pages)
+                            failed_global_stores.add(s_id)
 
+                # Fase 2: Cruce local de toda la Watchlist contra el caché global (0 HTTP en escaneos masivos)
                 for kit_idx, kit in enumerate(kits):
                     self.progress["current_kit"] = kit["name"]
                     queries_jp = json.loads(kit.get("queries_jp") or "[]")
@@ -406,20 +475,45 @@ class ScanService:
                                     kit["id"],
                                 ),
                             )
+                        kit["queries_jp"] = json.dumps(queries_jp, ensure_ascii=False)
+                        kit["queries_en"] = json.dumps(queries_en, ensure_ascii=False)
+                        kit["queries_ar"] = json.dumps(queries_ar, ensure_ascii=False)
 
                     tasks = []
-                    swept_results: list[tuple[dict[str, Any], list[RawListing], str | None]] = []
+                    swept_results: list[tuple[dict[str, Any], list[RawListing], str | None, bool]] = []
                     for store in stores:
                         s_id = int(store["id"])
-                        if s_id in ml_sweep_catalogs:
+                        if s_id in failed_global_stores:
+                            continue
+
+                        if s_id in store_catalogs:
                             matched = MercadoLibreARConnector.match_catalog_for_kit(
-                                ml_sweep_catalogs[s_id],
+                                store_catalogs[s_id],
                                 kit,
                                 query_ar=queries_ar[0] if queries_ar else "",
                                 max_results=10,
                             )
-                            swept_results.append((store, matched, None))
+                            # Consulta puntual SOLO en escaneo individual de 1 kit cuando el barrido parcial no lo trajo
+                            if (
+                                not matched
+                                and kit_id is not None
+                                and s_id not in complete_catalog_stores
+                                and s_id not in blocked_stores
+                                and store["adapter"] != "mercadolibre_ar"
+                            ):
+                                if store["region"] == "AR":
+                                    query = queries_ar[0]
+                                elif store["adapter"] in english_jp_adapters:
+                                    query = queries_en[0]
+                                else:
+                                    query = queries_jp[0]
+                                tasks.append(_fetch_store(client, store, query))
+                                continue
+
+                            swept_results.append((store, matched, None, s_id in complete_catalog_stores))
                             continue
+
+                        # Tienda con global_sweep desactivado manualmente -> consulta puntual clásica
                         if store["region"] == "AR":
                             query = queries_ar[0]
                         elif store["adapter"] in english_jp_adapters:
@@ -432,14 +526,14 @@ class ScanService:
                     batch_results = list(await asyncio.gather(*tasks)) + swept_results
                     cross_store_items: list[tuple[dict[str, Any], Any]] = []
                     seen_by_store: dict[int, list[str]] = {}
-                    ok_store_ids: set[int] = set()
+                    ok_store_complete: dict[int, bool] = {}
 
-                    for store, raw_listings, err_msg in batch_results:
+                    for store, raw_listings, err_msg, is_authoritative in batch_results:
                         if err_msg:
                             errors.append(err_msg)
                             continue
                         s_id = int(store["id"])
-                        ok_store_ids.add(s_id)
+                        ok_store_complete[s_id] = is_authoritative
                         for raw in raw_listings:
                             cross_store_items.append((store, raw))
                             seen_by_store.setdefault(s_id, []).append(raw.external_id)
@@ -472,8 +566,13 @@ class ScanService:
                             price_ars_landed=breakdown.price_ars_landed,
                         )
 
-                    for s_id in ok_store_ids:
-                        self._deactivate_missing(int(kit["id"]), s_id, seen_by_store.get(s_id, []))
+                    for s_id, is_authoritative in ok_store_complete.items():
+                        self._deactivate_missing(
+                            int(kit["id"]),
+                            s_id,
+                            seen_by_store.get(s_id, []),
+                            partial_sweep=not is_authoritative,
+                        )
 
                     kit_alerts = alert_engine.evaluate_kit(int(kit["id"]), scan_started_at=now_start)
                     all_new_alerts.extend(kit_alerts)
@@ -617,9 +716,24 @@ class ScanService:
                 )
             return listing_id
 
-    def _deactivate_missing(self, kit_id: int, store_id: int, seen_ids: list[str]) -> None:
+    def _deactivate_missing(
+        self,
+        kit_id: int,
+        store_id: int,
+        seen_ids: list[str],
+        *,
+        partial_sweep: bool = False,
+    ) -> None:
         with self.db.connect() as conn:
             if not seen_ids:
+                if partial_sweep:
+                    # En barridos parciales (ej. top 48 de Amazon JP), no borrar listados vistos hace menos de 72h
+                    cutoff = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+                    conn.execute(
+                        "UPDATE listings SET is_active = 0 WHERE kit_id = ? AND store_id = ? AND last_seen_at < ?",
+                        (kit_id, store_id, cutoff),
+                    )
+                    return
                 conn.execute(
                     "UPDATE listings SET is_active = 0 WHERE kit_id = ? AND store_id = ?",
                     (kit_id, store_id),
@@ -631,8 +745,14 @@ class ScanService:
                 [kit_id, store_id, *seen_ids],
             )
 
-    async def discover_query(self, query: str, box_tier: str | None = None) -> dict[str, Any]:
-        """Búsqueda libre en vivo con queries optimizadas por IA (1 llamada cacheada) + MSRP oficial Bandai."""
+    async def discover_query(
+        self,
+        query: str,
+        box_tier: str | None = None,
+        *,
+        punctual_fallback: bool = False,
+    ) -> dict[str, Any]:
+        """Búsqueda libre priorizando caché global de todas las tiendas; consulta puntual solo para desambiguación."""
         q = (query or "").strip()
         if not q:
             return {"query": "", "query_plan": None, "official_msrp": None, "results": [], "errors": []}
@@ -649,46 +769,75 @@ class ScanService:
         plan, plan_source = await classifier.optimize_search_queries_async(q)
         effective_box = box_tier or plan.box_tier
         english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify"}
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(4)
 
         cached_ml = self._load_ml_sweep_cache()
         cached_ml_items = [RawListing(**x) for x in cached_ml.get("items", [])] if cached_ml.get("items") else []
 
+        virtual = {
+            "name": plan.official_name or q,
+            "grade": plan.grade,
+            "required_keywords": plan.required_keywords,
+            "queries_jp": [plan.query_jp],
+            "queries_en": [plan.query_en],
+        }
+
+        cache_stores_used = 0
+        punctual_queries_made = 0
+        missing_punctual_stores = 0
+
         async def _query_one(client: httpx.AsyncClient, store: dict[str, Any]):
+            nonlocal cache_stores_used, punctual_queries_made, missing_punctual_stores
             connector = get_connector(store, proxy_name=proxy_name)
-            virtual = {
-                "name": plan.official_name or q,
-                "grade": plan.grade,
-                "required_keywords": plan.required_keywords,
-            }
-            if isinstance(connector, MercadoLibreARConnector) and connector.is_sweep_enabled() and cached_ml_items:
-                local_hits = MercadoLibreARConnector.match_catalog_for_kit(
-                    cached_ml_items, virtual, query_ar=plan.query_ar, max_results=8
-                )
-                # Con modo Barrido General activo y caché cargada, evitar gastar créditos extra de SerpApi por búsqueda libre
-                return store, local_hits, None
-            if connector.get_catalog_url():
+            s_id = int(store["id"])
+
+            if isinstance(connector, MercadoLibreARConnector) and connector.is_sweep_enabled():
+                if cached_ml_items:
+                    cache_stores_used += 1
+                    local_hits = MercadoLibreARConnector.match_catalog_for_kit(
+                        cached_ml_items, virtual, query_ar=plan.query_ar, max_results=8
+                    )
+                    return store, local_hits, None
+                # Sin caché de ML todavía -> no gastar créditos en búsqueda libre
+                return store, [], None
+
+            if connector.is_global_sweep_enabled():
                 cat_items, cat_err, _, _ = await self.get_or_refresh_store_catalog(client, store, proxy_name)
-                if not cat_err and cat_items:
+                cached_meta = self._load_store_catalog_cache(s_id)
+                is_complete = bool(cached_meta.get("is_complete", bool(connector.get_catalog_url())))
+                is_blocked = bool(cached_meta.get("blocked_until")) or bool(cat_err and "anti-bot" in cat_err.lower())
+
+                if cat_items:
+                    cache_stores_used += 1
                     local_hits = MercadoLibreARConnector.match_catalog_for_kit(
                         cat_items, virtual, query_ar=plan.query_ar, max_results=8
                     )
-                    return store, local_hits, None
+                    if local_hits or is_complete or is_blocked or not punctual_fallback:
+                        if not local_hits and not is_complete and not is_blocked:
+                            missing_punctual_stores += 1
+                        return store, local_hits, None
+                elif is_blocked or not punctual_fallback:
+                    if not is_blocked and not is_complete:
+                        missing_punctual_stores += 1
+                    return store, [], cat_err
+
+            # Consulta puntual solo cuando global_sweep está desactivado o el usuario pidió desambiguación en vivo
             if store["region"] == "AR":
                 store_q = plan.query_ar
             elif store["adapter"] in english_jp_adapters:
                 store_q = plan.query_en
             else:
                 store_q = plan.query_jp
-            per_store_timeout = 55.0 if connector.config.get("apify_token") else 25.0 if connector.config.get("serpapi_key") else 12.0
+            per_store_timeout = 55.0 if connector.config.get("apify_token") else 25.0 if connector.config.get("serpapi_key") else 14.0
             async with sem:
                 try:
+                    punctual_queries_made += 1
                     items = await asyncio.wait_for(connector.search(client, store_q, max_results=8), timeout=per_store_timeout)
                     return store, items, None
                 except Exception as exc:
                     return store, [], f"[{store['slug']}] {exc}"
 
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:
             msrp_task = asyncio.create_task(lookup_official_msrp(plan.query_en, client=client))
             store_results = await asyncio.gather(*[_query_one(client, s) for s in stores])
             official_msrp = await msrp_task
@@ -767,6 +916,10 @@ class ScanService:
             "ai_status": classifier.last_status_note or "Heurístico",
             "ai_calls": classifier.calls_made_in_run,
             "ai_tokens": classifier.tokens_used_in_run,
+            "cache_stores_used": cache_stores_used,
+            "punctual_queries_made": punctual_queries_made,
+            "can_punctual_disambiguate": (missing_punctual_stores > 0) and not punctual_fallback,
+            "missing_stores_count": missing_punctual_stores,
             "results": combined,
             "errors": errors,
         }

@@ -57,6 +57,7 @@ class SimulateRequest(BaseModel):
 class DiscoverRequest(BaseModel):
     query: str
     box_tier: str | None = None
+    punctual_fallback: bool = False
 
 
 class MsrpLookupRequest(BaseModel):
@@ -588,10 +589,14 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             try:
                 sid = int(str(cr["key"]).replace("store_catalog_cache_", ""))
                 cc = json.loads(cr["value_json"]) or {}
-                if cc.get("fetched_at"):
+                if cc.get("fetched_at") or cc.get("blocked_until"):
                     catalog_meta_by_store[sid] = {
-                        "fetched_at": cc.get("fetched_at"),
+                        "fetched_at": cc.get("fetched_at") or "",
+                        "mode": cc.get("mode") or ("catalog_url" if cc.get("catalog_url") else "global_sweep"),
                         "catalog_url": cc.get("catalog_url") or "",
+                        "queries": cc.get("queries") or [],
+                        "is_complete": bool(cc.get("is_complete", False)),
+                        "blocked_until": cc.get("blocked_until") or "",
                         "pages": int(cc.get("pages") or 0),
                         "items_count": int(cc.get("items_count") or len(cc.get("items") or [])),
                         "in_stock_count": int(cc.get("in_stock_count") or 0),
@@ -615,6 +620,10 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             masked_cfg["has_serpapi_key"] = has_serpapi
             masked_cfg["has_apify_token"] = has_apify
             r["config_json"] = masked_cfg
+            conn_info = get_connector(r)
+            r["default_sweep_queries"] = list(conn_info.DEFAULT_SWEEP_QUERIES)
+            r["default_cache_hours"] = float(conn_info.default_cache_hours)
+            r["global_sweep_active"] = bool(conn_info.is_global_sweep_enabled())
             if r["slug"] == "mercadolibre_ar":
                 r["ml_sweep_status"] = sweep_meta
             if int(r["id"]) in catalog_meta_by_store:
@@ -743,10 +752,14 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             items, err, _, pages = await scanner.get_or_refresh_store_catalog(
                 client, store, proxy_name, force_refresh=True
             )
-        if err:
+        if err and not items:
             return {"ok": False, "error": err, "items_count": 0, "in_stock_count": 0, "pages": 0, "sample": []}
+        meta = scanner._load_store_catalog_cache(store_id)
         return {
-            "ok": True,
+            "ok": not bool(err),
+            "error": err or "",
+            "mode": meta.get("mode") or "global_sweep",
+            "is_complete": bool(meta.get("is_complete", False)),
             "items_count": len(items),
             "in_stock_count": sum(1 for i in items if i.in_stock),
             "pages": pages,
@@ -778,6 +791,11 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                         return {"ok": False, "error": sweep_err, "count": 0, "sample": []}
                 else:
                     items = await connector.search(client, query, max_results=5)
+                    scanner._mark_store_status(store_id, "ok", "")
+                    prev_cat = scanner._load_store_catalog_cache(store_id)
+                    if prev_cat.get("blocked_until"):
+                        prev_cat["blocked_until"] = ""
+                        scanner._save_store_catalog_cache(store_id, prev_cat)
             return {
                 "ok": True,
                 "count": len(items),
@@ -901,12 +919,17 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         kit_id: int | None = None,
         store_id: int | None = None,
         sync: bool = False,
+        force_refresh: bool = False,
     ):
         if scanner.is_scanning:
             return {"status": "already_running"}
         if sync:
-            return await scanner.run_scan(trigger="manual", kit_id=kit_id, store_id=store_id)
-        background_tasks.add_task(scanner.run_scan, trigger="manual", kit_id=kit_id, store_id=store_id)
+            return await scanner.run_scan(
+                trigger="manual", kit_id=kit_id, store_id=store_id, force_refresh=force_refresh
+            )
+        background_tasks.add_task(
+            scanner.run_scan, trigger="manual", kit_id=kit_id, store_id=store_id, force_refresh=force_refresh
+        )
         return {"status": "started"}
 
     @app.get("/api/alerts")
@@ -1006,7 +1029,11 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     @app.post("/api/discover")
     async def api_discover(req: DiscoverRequest):
-        return await scanner.discover_query(req.query, box_tier=req.box_tier)
+        return await scanner.discover_query(
+            req.query,
+            box_tier=req.box_tier,
+            punctual_fallback=req.punctual_fallback,
+        )
 
     @app.post("/api/landed/simulate")
     async def simulate_landed(req: SimulateRequest):
