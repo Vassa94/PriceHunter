@@ -1101,8 +1101,8 @@ window.deleteStore = async (id) => {
 };
 
 window.testStore = async (id) => {
-  toast("Probando búsqueda en vivo...");
-  const res = await api(`/api/stores/${id}/test?query=RG+Sazabi`, { method: "POST" });
+  toast("Probando búsqueda en vivo (Gundam)...");
+  const res = await api(`/api/stores/${id}/test?query=Gundam`, { method: "POST" });
   if (res.ok) {
     toast(`OK: ${res.count} resultados encontrados`);
   } else {
@@ -1745,7 +1745,71 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   document.getElementById("btn-open-store-modal").addEventListener("click", () => {
     document.getElementById("form-store").reset();
+    const resBox = document.getElementById("store-probe-result");
+    if (resBox) {
+      resBox.className = "hidden";
+      resBox.innerHTML = "";
+    }
     document.getElementById("modal-store").showModal();
+  });
+
+  document.getElementById("btn-probe-store").addEventListener("click", async () => {
+    const f = document.getElementById("form-store");
+    const urlInput = document.getElementById("store-base-url-input");
+    const btn = document.getElementById("btn-probe-store");
+    const resBox = document.getElementById("store-probe-result");
+    const rawUrl = String(urlInput.value || "").trim();
+    if (!rawUrl) {
+      toast("Primero pegá la URL de la tienda (ej: https://hadouken.com.ar)");
+      urlInput.focus();
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "Analizando...";
+    resBox.className = "alert-types-box";
+    resBox.innerHTML = `<div class="kit-meta">Conectando con <strong>${escapeHtml(rawUrl)}</strong>, detectando plataforma y probando búsqueda en vivo...</div>`;
+    try {
+      const r = await api("/api/stores/probe", { method: "POST", body: JSON.stringify({ url: rawUrl }) });
+      if (r.base_url) f.elements.namedItem("base_url").value = r.base_url;
+      if (r.name) f.elements.namedItem("name").value = r.name;
+      if (r.slug) f.elements.namedItem("slug").value = r.slug;
+      if (r.region) f.elements.namedItem("region").value = r.region;
+      if (r.currency) f.elements.namedItem("currency").value = r.currency;
+      if (r.adapter) f.elements.namedItem("adapter").value = r.adapter;
+      if (r.search_url_template) f.elements.namedItem("search_url_template").value = r.search_url_template;
+
+      if (r.compatible) {
+        const sampleHtml = (r.sample || []).length
+          ? `<div style="margin-top:0.35rem; display:flex; flex-direction:column; gap:3px;">` +
+            r.sample
+              .map(
+                (it) =>
+                  `<div class="kit-meta" style="display:flex; justify-content:space-between; gap:8px;">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">• ${escapeHtml(it.title)}</span>
+                    <strong class="num" style="color:var(--text); flex-shrink:0;">${fmtOrig(it.price_original, it.currency)}</strong>
+                  </div>`
+              )
+              .join("") +
+            `</div>`
+          : "";
+        resBox.innerHTML = `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
+            <span class="badge badge-import">✅ Compatible · ${escapeHtml(r.platform || r.adapter)}</span>
+            <span class="kit-meta">${r.count} resultados para "${escapeHtml(r.test_query || "gundam")}"</span>
+          </div>
+          <div class="kit-meta" style="color:var(--text);">${escapeHtml(r.message || "Configuración completada automáticamente.")}</div>
+          ${sampleHtml}`;
+      } else {
+        resBox.innerHTML = `
+          <div><span class="badge badge-err">❌ No compatible automáticamente</span></div>
+          <div class="kit-meta" style="color:var(--red-text);">${escapeHtml(r.error || "No se pudo validar el buscador de esta web.")}</div>`;
+      }
+    } catch (err) {
+      resBox.innerHTML = `<div class="kit-meta" style="color:var(--red-text);">Error validando URL: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔍 Detectar y probar";
+    }
   });
   const setAlertTypePreset = (keys) => {
     const allowed = new Set(keys);

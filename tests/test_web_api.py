@@ -455,3 +455,52 @@ def test_create_kit_with_initial_listings_populates_radar_immediately(tmp_path: 
     epyon_ml = RawListing(external_id="e1", title="Figura Gundam Mobile Suit - Gundam Epyon (2655094) - Bandai", url="https://x/e1", price_original=210600, currency="ARS")
     ev_e = heuristic_evaluate(kit_epyon, epyon_ml, "AR")
     assert ev_e.is_match is False and ev_e.confidence < 0.88
+
+
+async def test_store_prober_autodetects_prestashop_and_blocks():
+    import respx
+    import httpx
+    from pricehunter.services.store_prober import probe_store_url
+
+    home_html = """
+    <html>
+      <head><title>Hadouken | TCG y Model Kits en Argentina</title></head>
+      <body>
+        <form action="//hadouken.com.ar/busqueda" method="get">
+          <input type="hidden" name="controller" value="search" />
+          <input type="text" name="s" placeholder="Buscar" />
+        </form>
+      </body>
+    </html>
+    """
+    search_html = """
+    <html><body>
+      <article class="product-miniature" data-id-product="76894">
+        <h3 class="s_title_block"><a href="/model-kit/76894-gundam-aerial.html">Bandai Hg 1/144 Gundam Aerial Model Kit</a></h3>
+        <span class="price">$ 64.900</span>
+        <img data-src="https://hadouken.com.ar/133326-medium_default/aerial.jpg" />
+      </article>
+    </body></html>
+    """
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://hadouken.com.ar/busqueda", params={"controller": "search", "s": "gundam"}).mock(
+            return_value=httpx.Response(200, text=search_html)
+        )
+        mock.get("https://hadouken.com.ar/").mock(return_value=httpx.Response(200, text=home_html))
+        res = await probe_store_url("hadouken.com.ar")
+        assert res["ok"] is True
+        assert res["compatible"] is True
+        assert res["platform"] == "PrestaShop"
+        assert res["adapter"] == "generic_jsonld"
+        assert res["search_url_template"] == "https://hadouken.com.ar/busqueda?controller=search&s={query}"
+        assert res["slug"] == "hadouken_ar"
+        assert res["count"] == 1
+        assert res["sample"][0]["price_original"] == 64900.0
+        assert res["sample"][0]["image_url"].endswith("aerial.jpg")
+
+    # Sitio bloqueado por Cloudflare / 403 -> compatible=False con mensaje claro
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://bloqueada.com.ar").mock(return_value=httpx.Response(403, text="Just a moment... Cloudflare"))
+        res_blk = await probe_store_url("https://bloqueada.com.ar")
+        assert res_blk["compatible"] is False
+        assert "anti-bot" in res_blk["error"].lower() or "cloudflare" in res_blk["error"].lower()

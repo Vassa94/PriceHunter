@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>PriceHunter · Radar Gunpla JP ↔ AR</title>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-13" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-13" />
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-14" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-14" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-13" defer></script>
+  <script src="/static/app.js?v={{ version }}-14" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -615,8 +615,17 @@
   <dialog id="modal-store" class="modal">
     <form id="form-store" class="form-grid">
       <h3>Agregar Nueva Tienda</h3>
-      <label>Nombre visible <input type="text" name="name" required placeholder="Ej: Mi Tienda Gunpla AR" /></label>
-      <label>Identificador (slug) <input type="text" name="slug" required placeholder="mi_tienda_ar" /></label>
+      <label>Pegá la URL de la tienda para detectar plataforma y validar conexión
+        <div style="display:flex; gap:6px;">
+          <input type="url" name="base_url" id="store-base-url-input" required placeholder="https://hadouken.com.ar" style="flex:1;" />
+          <button type="button" class="btn btn-sm btn-primary" id="btn-probe-store">🔍 Detectar y probar</button>
+        </div>
+      </label>
+      <div id="store-probe-result" class="hidden"></div>
+      <div class="inline-pair">
+        <label>Nombre visible <input type="text" name="name" required placeholder="Ej: Hadouken (AR)" /></label>
+        <label>Identificador (slug) <input type="text" name="slug" required placeholder="hadouken_ar" /></label>
+      </div>
       <div class="inline-pair">
         <label>Región
           <select name="region"><option value="AR">Argentina (AR)</option><option value="JP">Japón / Intl (JP)</option></select>
@@ -628,8 +637,7 @@
       <label>Plataforma / Adaptador
         <select name="adapter" id="store-adapter-select"></select>
       </label>
-      <label>URL Base <input type="url" name="base_url" required placeholder="https://www.mitienda.com.ar" /></label>
-      <label>URL de búsqueda (opcional, usar {query})
+      <label>URL de búsqueda (se autocompleta al detectar, usar {query})
         <input type="text" name="search_url_template" placeholder="https://www.mitienda.com.ar/search/?q={query}" />
       </label>
       <label class="toggle-inline">

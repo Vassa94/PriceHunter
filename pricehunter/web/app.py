@@ -33,6 +33,7 @@ from pricehunter.services.fx import fetch_and_store_fx
 from pricehunter.services.landed_cost import calculate_landed_cost
 from pricehunter.services.notifiers import ALL_ALERT_TYPES, NotificationDispatcher
 from pricehunter.services.scanner import ScanService
+from pricehunter.services.store_prober import probe_store_url
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,11 @@ class DiscoverRequest(BaseModel):
 
 class MsrpLookupRequest(BaseModel):
     query: str
+
+
+class StoreProbeRequest(BaseModel):
+    url: str
+    query: str = ""
 
 
 def create_app(config: RuntimeConfig | None = None) -> FastAPI:
@@ -686,10 +692,16 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Tienda no encontrada")
         return {"status": "deleted"}
 
+    @app.post("/api/stores/probe")
+    async def api_probe_store(req: StoreProbeRequest):
+        q = (req.query or "").strip()
+        queries = (q, "gundam", "bandai") if q else ("gundam", "bandai")
+        return await probe_store_url(req.url, test_queries=queries)
+
     @app.post("/api/stores/{store_id}/test")
     async def test_store(
         store_id: int,
-        query: str = Query(default="RG Sazabi"),
+        query: str = Query(default="Gundam"),
         sweep: bool = Query(default=False),
     ):
         with db.connect() as conn:

@@ -899,22 +899,37 @@ class GenericJsonLdConnector(BaseConnector):
             if len(results) >= max_results:
                 return results
 
-        # 2. Fallback HTML genérico para tarjetas de producto (Wix Stores, Empretienda, etc.)
-        for card in soup.select("[data-hook='product-list-grid-item'], .product-card, article"):
-            link_el = card.select_one("a[href]")
+        # 2. Fallback HTML genérico para tarjetas de producto (PrestaShop, Wix Stores, Empretienda, etc.)
+        seen_hrefs: set[str] = set()
+        for card in soup.select("[data-hook='product-list-grid-item'], article.product-miniature, .product-card, article"):
+            link_el = card.select_one("h2 a[href], h3 a[href], .s_title_block a[href], .product-title a[href], a[href]")
             if not link_el:
                 continue
-            title_el = card.select_one("[data-hook='product-item-name'], h2, h3, .title")
+            title_el = card.select_one("[data-hook='product-item-name'], .s_title_block a, .product-title a, h2, h3, .title")
             title = (title_el.get_text(" ", strip=True) if title_el else link_el.get_text(" ", strip=True)).strip()
-            price_el = card.select_one("[data-hook='product-item-price-to-pay'], [class*='price']")
+            price_el = card.select_one("[data-hook='product-item-price-to-pay'], [itemprop='price'], .price, [class*='price']")
             price = parse_ars_price(price_el.get_text(" ", strip=True) if price_el else "")
             if not title or not price:
                 continue
             href = self.resolve_url(link_el.get("href", ""))
+            if href in seen_hrefs:
+                continue
+            seen_hrefs.add(href)
             img_el = card.select_one("img")
+            img_src = ""
+            if img_el:
+                raw_img = img_el.get("data-src") or img_el.get("data-original") or img_el.get("src") or ""
+                if raw_img and not str(raw_img).startswith("data:"):
+                    img_src = self.resolve_url(str(raw_img))
+            card_low = card.get_text(" ", strip=True).lower()
+            oos_node = card.select_one(".out-of-stock, .out_of_stock, .product-unavailable, .pro_out_of_stock, .sold_out")
+            in_stock = not oos_node and not any(
+                m in card_low for m in ("agotado", "sin stock", "out of stock", "no disponible")
+            )
+            prod_id = str(card.get("data-id-product") or "").strip()
             results.append(
                 RawListing(
-                    external_id=make_external_id(self.slug, href, title),
+                    external_id=prod_id or make_external_id(self.slug, href, title),
                     title=title,
                     url=href,
                     price_original=price,
@@ -922,8 +937,8 @@ class GenericJsonLdConnector(BaseConnector):
                     seller_name=self.name,
                     seller_type="official_shop",
                     condition_hint="new_unbuilt",
-                    in_stock="agotado" not in card.get_text(" ", strip=True).lower(),
-                    image_url=(img_el.get("src") or "") if img_el else "",
+                    in_stock=in_stock,
+                    image_url=img_src,
                 )
             )
             if len(results) >= max_results:
