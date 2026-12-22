@@ -1032,6 +1032,9 @@ class ScanService:
                         self._mark_store_cooldown(s_id)
                     return store, [], f"[{store['slug']}] {exc}"
                 except Exception as exc:
+                    # Recordar que ya se intentó consultar esta query en la tienda para no re-ofrecerla en bucle
+                    if store["adapter"] != "mercadolibre_ar" and connector.is_global_sweep_enabled():
+                        self._merge_punctual_into_store_cache(s_id, store_q, [])
                     return store, [], f"[{store['slug']}] {exc}"
 
         async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:

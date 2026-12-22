@@ -2031,7 +2031,11 @@ document.addEventListener("DOMContentLoaded", async () => {
         data.can_punctual_disambiguate && missingNames.length
           ? `<div class="kit-meta" style="margin-top:0.35rem;">Tiendas con caché parcial sin coincidencia: <strong>${escapeHtml(missingListTxt)}</strong> (las demás ya tienen catálogo completo en caché).</div>`
           : "";
-      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} ${cacheBadge} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}${partialNote}</div><div class="row-actions">${disambBtn}<button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
+      const errs = Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
+      const errNote = errs.length
+        ? `<div class="kit-meta" style="margin-top:0.35rem; color:var(--orange-text);">Avisos de tiendas: ${escapeHtml(errs.slice(0, 3).join(" · "))}</div>`
+        : "";
+      out.innerHTML = `<div class="panel-head"><div>${msrpHtml} ${cacheBadge} <span class="muted">(${data.results.length} resultados válidos · ${escapeHtml(data.ai_status)})</span>${planHtml}${partialNote}${errNote}</div><div class="row-actions">${disambBtn}<button type="button" class="btn btn-sm btn-primary" onclick="addLastDiscoverToWatchlist()">+ Sumar a Watchlist</button><button type="button" class="btn btn-sm btn-ghost" onclick="document.getElementById('discover-results').classList.add('hidden')" aria-label="Cerrar resultados">✕</button></div></div>${rowsHtml}`;
     } catch (err) {
       out.innerHTML = `<p style="color:var(--red-text);">Error buscando: ${escapeHtml(err.message)}</p>`;
     } finally {
