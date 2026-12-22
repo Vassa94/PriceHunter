@@ -448,6 +448,7 @@ async function loadOverview() {
   const sp = document.getElementById("sched-pill");
   const spMob = document.getElementById("sched-pill-mobile");
   if (data.schedule.is_scanning) {
+    window.__wasScanning = true;
     const p = data.schedule.progress || {};
     const scanTxt = p.total_kits
       ? `Escaneando ${p.done_kits}/${p.total_kits} (${p.listings_found || 0} list.)`
@@ -459,12 +460,16 @@ async function loadOverview() {
       spMob.classList.add("scanning");
     }
     if (!window.__scanPoll) {
-      window.__scanPoll = setInterval(() => loadOverview(), 3000);
+      window.__scanPoll = setInterval(() => loadOverview(), 2000);
     }
   } else {
     if (window.__scanPoll) {
       clearInterval(window.__scanPoll);
       window.__scanPoll = null;
+    }
+    if (window.__wasScanning) {
+      window.__wasScanning = false;
+      toast("Escaneo completado · Radar actualizado");
     }
     const hrs = (data.schedule.hours || []).join(" · ");
     const hrsShort = (data.schedule.hours || []).map((h) => h.split(":")[0]).join("·") + (data.schedule.hours?.length ? "h" : "");
@@ -793,8 +798,15 @@ window.deleteKit = async (id) => {
 };
 
 window.scanSingleKit = async (id) => {
-  await api(`/api/scan?kit_id=${id}`, { method: "POST" });
-  toast("Escaneo lanzado para este kit...");
+  const res = await api(`/api/scan?kit_id=${id}`, { method: "POST" });
+  if (res.status === "already_running") {
+    toast("Ya hay un escaneo corriendo en segundo plano...");
+  } else {
+    toast("Escaneo lanzado para este kit...");
+  }
+  window.__wasScanning = true;
+  setTimeout(() => loadOverview(), 700);
+  setTimeout(() => loadOverview(), 2500);
 };
 
 window.openKitHistory = async (kitId) => {
@@ -811,24 +823,49 @@ window.openKitHistory = async (kitId) => {
     </span>`;
 
   const tbody = document.getElementById("kit-listings-tbody");
-  tbody.innerHTML = data.listings.length
-    ? data.listings
-        .map(
-          (l) => `<tr data-listing-id="${l.id}" data-store-name="${escapeHtml(l.store_name)}" data-region="${escapeHtml(l.store_region || "")}">
-            <td><strong>${escapeHtml(shortStoreName(l.store_name))}</strong><div class="muted">${escapeHtml(l.seller_name)} ${l.seller_type === "official_shop" ? '<span class="badge badge-shop">Oficial</span>' : ""}</div></td>
-            <td>${escapeHtml(l.title)}</td>
-            <td class="r num">${fmtOrig(l.price_original, l.currency)}</td>
-            <td class="r num">${fmtARSCompact(l.price_ars_base)}</td>
-            <td class="r num"><strong>${fmtARSCompact(l.price_ars_landed)}</strong></td>
-            <td><span class="badge ${l.is_valid_match ? "badge-import" : "badge-err"}">${l.is_valid_match ? "Válido" : "Descartado"}</span><div class="muted">${escapeHtml(l.ai_reason)}</div></td>
-            <td class="r">
-              <a class="link" href="${escapeHtml(l.url)}" target="_blank" rel="noopener">Ver ↗</a>
-              ${l.proxy_url && l.proxy_url !== l.url ? `<br/><a class="link" href="${escapeHtml(l.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
-            </td>
-          </tr>`
-        )
-        .join("")
-    : `<tr><td colspan="7" class="muted" style="text-align:center; padding:1.25rem;">Sin publicaciones registradas aún para este kit.</td></tr>`;
+  const renderListingRow = (l, extraCls = "") => `<tr class="${extraCls}" data-listing-id="${l.id}" data-store-name="${escapeHtml(l.store_name)}" data-region="${escapeHtml(l.store_region || "")}">
+    <td><strong>${escapeHtml(shortStoreName(l.store_name))}</strong><div class="muted">${escapeHtml(l.seller_name)} ${l.seller_type === "official_shop" ? '<span class="badge badge-shop">Oficial</span>' : ""}</div></td>
+    <td>${escapeHtml(l.title)}</td>
+    <td class="r num">${fmtOrig(l.price_original, l.currency)}</td>
+    <td class="r num">${fmtARSCompact(l.price_ars_base)}</td>
+    <td class="r num"><strong>${fmtARSCompact(l.price_ars_landed)}</strong></td>
+    <td><span class="badge ${l.is_valid_match ? "badge-import" : "badge-err"}">${l.is_valid_match ? "Válido" : "Descartado"}</span><div class="muted">${escapeHtml(l.ai_reason)}</div></td>
+    <td class="r">
+      <a class="link" href="${escapeHtml(l.url)}" target="_blank" rel="noopener">Ver ↗</a>
+      ${l.proxy_url && l.proxy_url !== l.url ? `<br/><a class="link" href="${escapeHtml(l.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
+    </td>
+  </tr>`;
+
+  const validList = (data.listings || []).filter((l) => l.is_valid_match && l.is_authentic_bandai !== 0);
+  const discardedList = (data.listings || []).filter((l) => !l.is_valid_match || l.is_authentic_bandai === 0);
+
+  if (!validList.length && !discardedList.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center; padding:1.25rem;">Sin publicaciones registradas aún para este kit.</td></tr>`;
+  } else {
+    let html = validList.length
+      ? validList.map((l) => renderListingRow(l)).join("")
+      : `<tr><td colspan="7" class="muted" style="text-align:center; padding:0.9rem;">Sin publicaciones válidas en stock actualmente para este kit.</td></tr>`;
+    if (discardedList.length) {
+      html += `<tr class="discarded-toggle-row"><td colspan="7" style="text-align:center; padding:0.55rem;">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-discarded" data-expanded="0">
+          Mostrar ${discardedList.length} ${discardedList.length === 1 ? "publicación descartada" : "publicaciones descartadas"}
+        </button>
+      </td></tr>`;
+      html += discardedList.map((l) => renderListingRow(l, "discarded-listing-row hidden")).join("");
+    }
+    tbody.innerHTML = html;
+    const togBtn = document.getElementById("btn-toggle-discarded");
+    if (togBtn) {
+      togBtn.addEventListener("click", () => {
+        const exp = togBtn.dataset.expanded === "1";
+        togBtn.dataset.expanded = exp ? "0" : "1";
+        tbody.querySelectorAll("tr.discarded-listing-row").forEach((tr) => tr.classList.toggle("hidden", exp));
+        togBtn.textContent = exp
+          ? `Mostrar ${discardedList.length} ${discardedList.length === 1 ? "publicación descartada" : "publicaciones descartadas"}`
+          : `Ocultar publicaciones descartadas (${discardedList.length})`;
+      });
+    }
+  }
 
   if (!modal.open) modal.showModal();
 
@@ -1977,7 +2014,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-scan-now").addEventListener("click", async () => {
     const res = await api("/api/scan", { method: "POST" });
     toast(res.status === "started" ? "Escaneo iniciado en segundo plano..." : "Ya hay un escaneo corriendo.");
-    setTimeout(loadOverview, 1500);
+    window.__wasScanning = true;
+    setTimeout(() => loadOverview(), 700);
+    setTimeout(() => loadOverview(), 2500);
   });
 
   document.getElementById("btn-clear-alerts").addEventListener("click", async () => {

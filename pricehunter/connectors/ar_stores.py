@@ -208,6 +208,7 @@ class MercadoLibreARConnector(BaseConnector):
         query: str,
         max_results: int = 48,
         start: int = 0,
+        use_sweep_sort: bool = True,
     ) -> list[RawListing]:
         api_key = str(self.config.get("serpapi_key") or "").strip()
         if not api_key:
@@ -218,9 +219,10 @@ class MercadoLibreARConnector(BaseConnector):
             "q": query,
             "api_key": api_key,
         }
-        sort_val = str(self.config.get("serpapi_sort") or "").strip()
-        if sort_val:
-            params["sort"] = sort_val
+        if use_sweep_sort:
+            sort_val = str(self.config.get("serpapi_sort") or "").strip()
+            if sort_val:
+                params["sort"] = sort_val
         filters_val = str(self.config.get("serpapi_filters") or "").strip()
         if filters_val:
             params["filters"] = filters_val
@@ -746,9 +748,9 @@ class MercadoLibreARConnector(BaseConnector):
 
     async def search(self, client: httpx.AsyncClient, query: str, max_results: int = 12) -> list[RawListing]:
         provider = self.get_provider()
-        # 0. Si hay SerpApi configurado (recomendado), usar motor nativo mercado_libre
+        # 0. Si hay SerpApi configurado (recomendado), usar motor nativo mercado_libre ordenado por relevancia (no price_asc del barrido)
         if provider == "serpapi" and str(self.config.get("serpapi_key") or "").strip():
-            return await self._search_serpapi(client, query, max_results=max_results)
+            return await self._search_serpapi(client, query, max_results=max_results, use_sweep_sort=False)
 
         # 0b. Si hay token de Apify configurado, usar karamelo/mercadolibre-scraper-espanol-castellano
         if provider == "apify" and str(self.config.get("apify_token") or "").strip():

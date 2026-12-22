@@ -859,3 +859,123 @@ async def test_mandarake_dom_fix_eg_rx78_isolation_and_ml_bootleg_floor(tmp_path
     # El precio en rg|rx-78-2|ver20 es $140.000 (Gunpla AR), NO el EG de $40k ni el bootleg de ML de $44.989
     assert by_key["rg|rx-78-2|ver20"]["best_ar"]["price_ars_base"] == 140000.0
     assert by_key["eg|rx-78-2"]["best_ar"]["price_ars_base"] == 40000.0
+
+
+@pytest.mark.asyncio
+async def test_ml_punctual_search_omits_sweep_price_asc_sort():
+    """La búsqueda puntual de 1 kit en SerpApi ML ordena por relevancia (no price_asc del barrido general)."""
+    captured_params: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"organic_results": []}
+
+    class FakeClient:
+        async def get(self, url, params=None, timeout=None):
+            captured_params.append(dict(params or {}))
+            return FakeResp()
+
+    conn = MercadoLibreARConnector(
+        {
+            "slug": "mercadolibre_ar",
+            "name": "Mercado Libre AR",
+            "region": "AR",
+            "currency": "ARS",
+            "base_url": "https://www.mercadolibre.com.ar",
+            "adapter": "mercadolibre_ar",
+            "config_json": json.dumps(
+                {
+                    "provider": "serpapi",
+                    "serpapi_key": "fake_key",
+                    "serpapi_sort": "price_asc",
+                    "serpapi_filters": "ITEM_CONDITION:2230284",
+                    "sweep_queries": ["gundam"],
+                    "sweep_pages": 1,
+                }
+            ),
+        }
+    )
+    client = FakeClient()
+    await conn.search(client, "HG 1/144 Gundam Calibarn", max_results=10)
+    await conn.sweep_catalog(client, sweep_queries=["gundam"], max_per_query=48)
+
+    assert len(captured_params) == 2
+    # Puntual: NO envía sort=price_asc (evita traer marcadores $40k antes del kit real)
+    assert "sort" not in captured_params[0]
+    assert captured_params[0]["filters"] == "ITEM_CONDITION:2230284"
+    # Barrido general: SÍ respeta sort=price_asc configurado por el usuario
+    assert captured_params[1]["sort"] == "price_asc"
+
+
+def test_scanner_skips_irrelevant_missing_term_noise_in_listings(tmp_path):
+    """Resultados irrelevantes ('Faltan términos: ...') no se graban como filas basura en listings."""
+    from pricehunter.db.database import Database
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.ai_classifier import ListingEvaluation
+    from pricehunter.services.scanner import ScanService
+
+    db = Database(tmp_path / "noise_skip.db")
+    seed_initial_data(db)
+    scanner = ScanService(db)
+    with db.connect() as conn:
+        kit_id = int(conn.execute("SELECT id FROM kits LIMIT 1").fetchone()["id"])
+        store_id = int(conn.execute("SELECT id FROM stores WHERE slug = 'mercadolibre_ar'").fetchone()["id"])
+
+    noise = RawListing(
+        external_id="MLA_MARKER",
+        title="Gundam Marker Ex Moonlight Butterfly",
+        url="https://ml/marker",
+        price_original=40000,
+        currency="ARS",
+    )
+    ev_noise = ListingEvaluation(
+        is_match=False,
+        is_authentic_bandai=True,
+        condition="new_unbuilt",
+        seller_type="private_reseller",
+        confidence=0.9,
+        reason="Faltan términos: calibarn",
+    )
+    lid_noise = scanner._upsert_listing_and_snapshot(
+        kit_id=kit_id,
+        store_id=store_id,
+        raw=noise,
+        ev=ev_noise,
+        ai_hash="h1",
+        price_ars_base=40000,
+        price_ars_landed=40000,
+    )
+    assert lid_noise == 0
+
+    # Pero una variante rechazada que SÍ menciona el kit (ej. SD Cross Silhouette) sí se registra para trazabilidad
+    variant = RawListing(
+        external_id="MLA_SD_CALIBARN",
+        title="Kit Sd Gundam Cross Silhouette Gundam Calibarn 1/144",
+        url="https://ml/sd-calibarn",
+        price_original=170599,
+        currency="ARS",
+    )
+    ev_variant = ListingEvaluation(
+        is_match=False,
+        is_authentic_bandai=True,
+        condition="new_unbuilt",
+        seller_type="retail_store",
+        confidence=0.95,
+        reason="Es versión SD Cross Silhouette, no HG",
+    )
+    lid_var = scanner._upsert_listing_and_snapshot(
+        kit_id=kit_id,
+        store_id=store_id,
+        raw=variant,
+        ev=ev_variant,
+        ai_hash="h2",
+        price_ars_base=170599,
+        price_ars_landed=170599,
+    )
+    assert lid_var > 0
+

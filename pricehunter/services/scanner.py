@@ -821,6 +821,14 @@ class ScanService:
     ) -> int:
         now = utcnow_iso()
         with self.db.connect() as conn:
+            # No contaminar el historial de un kit con resultados irrelevantes que ni siquiera mencionan el modelo
+            if (not ev.is_match) and str(ev.reason or "").startswith("Faltan términos:"):
+                existing = conn.execute(
+                    "SELECT id FROM listings WHERE kit_id = ? AND store_id = ? AND external_id = ?",
+                    (kit_id, store_id, raw.external_id),
+                ).fetchone()
+                if not existing:
+                    return 0
             conn.execute(
                 """
                 INSERT INTO listings (
