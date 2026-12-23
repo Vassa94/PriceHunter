@@ -1076,6 +1076,15 @@ def test_market_index_resolves_mg_144_hguc_typo_and_standardizes_names():
     assert s4 == "N/A"
     assert name4 == "SD EX-Standard RX-78-2 Gundam"
 
+    # P-Bandai intacto (sin mutilar a 'P-') y RGM-79SP deduplicado con GM Sniper II
+    ck5, name5, g5, s5 = canonicalize_title("P-Bandai 1/144 HG Lydo Wolf's GM Sniper II")
+    assert "P-Bandai" in name5
+    assert "P- " not in name5
+
+    ck6, _, _, _ = canonicalize_title("Bandai HGUC 1/144 RGM-79SP GM Sniper II")
+    assert ck6 == ck1
+
+
 
 
 

@@ -85,7 +85,7 @@ _FILLER_TOKENS = {
 # Códigos de catálogo puros (ej. oz-13ms, xxxg-01h, xvx-016, asw-g-08, msn-04) que pueden omitirse si el nombre está presente.
 # NO incluye códigos con sufijos de variante especial como msn-04ff (ff) o rx-78-2 cuando no hay otro nombre.
 _GENERIC_MODEL_CODE_RE = re.compile(
-    r"^(?:oz|xxxg|xvx|asw|zgmf|stts|gn|gat|zgm|rms|amx|msz|rx|ms|msn|ymx|gf13|gny|cb|svms|eb|v08|edm|md|cfp|gnx|rge|age|xvm)[\-][a-z0-9\-]+$",
+    r"^(?:oz|xxxg|xvx|asw|zgmf|stts|gn|gat|zgm|rms|rgm|amx|msz|rx|ms|msn|ymx|gf13|gny|cb|svms|eb|v08|edm|md|cfp|gnx|rge|age|xvm)[\-][a-z0-9\-]+$",
     re.I,
 )
 _VARIANT_CODE_KEEP_RE = re.compile(r"(?:04ff|ff$|f91|rx-78|ms-06[sc]?$|gp0\d)", re.I)
@@ -145,7 +145,7 @@ _SPECIAL_CASE_TOKENS = {
 _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\(\s*\d{6,8}\s*\)", re.I), " "),
     (re.compile(r"(?:^|\s)(?:#|no\.?\s*)\d{1,3}\b\s*[-–:|]?", re.I), " "),
-    (re.compile(r"\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
+    (re.compile(r"(?<!p-)\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
     (re.compile(r"\b(?:mobile\s+suit\s+gundam|mobile\s+suit)\b", re.I), " "),
     (re.compile(r"\b(?:the\s+)?witch\s+from\s+mercury\b", re.I), " "),
     (re.compile(r"\biron[\s\-]+blooded\s+orphans\b", re.I), " "),
@@ -155,8 +155,8 @@ _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgundam\s+wing\b", re.I), " "),
     (re.compile(r"\bchar['’]?s\s+counterattack\b", re.I), " "),
     (re.compile(r"\bendless\s+waltz\b", re.I), " EW "),
-    (re.compile(r"\b(?:color[\s\-]+(?:coded|separated)|plastic\s+model(?:\s+kit)?|model\s+kit|action\s+figure)\b", re.I), " "),
-    (re.compile(r"\b(?:gunpla|plamo|maqueta|figuras?|muneco|para\s+armar|sin\s+armar|original|nuevo|nueva|importado|disponible|en\s+stock|scale|escala)\b", re.I), " "),
+    (re.compile(r"\b(?:color[\s\-]+(?:coded|separated)|plastic\s+model(?:\s+kits?)?|model\s+kits?|action\s+figures?)\b", re.I), " "),
+    (re.compile(r"\b(?:gunpla|plamo|maqueta|figuras?|muneco|para\s+armar|sin\s+armar|original|nuevo|nueva|importado|disponible|en\s+stock|scale|escala|kits?)\b", re.I), " "),
     (re.compile(r"\b1\s*[:/]\s*(?:144|100|60|72|48)\b", re.I), " "),
     (
         re.compile(
