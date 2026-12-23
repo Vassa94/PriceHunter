@@ -347,7 +347,8 @@ class AlertEngine:
         rules: dict[str, Any],
         dedup_key_override: str | None = None,
     ) -> dict[str, Any] | None:
-        dedup_key = dedup_key_override or f"{alert_type}:{kit['id']}:{item['id']}"
+        # Deduplicar por tienda (evita 3 alertas idénticas cuando Mandarake/ML tienen varias publicaciones al mismo precio)
+        dedup_key = dedup_key_override or f"{alert_type}:{kit['id']}:store:{item['store_id']}"
         cooldown_h = int(rules.get("cooldown_hours") or 24)
         min_drop = float(rules.get("min_drop_retrigger_pct") or 5.0)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=cooldown_h)).replace(microsecond=0).isoformat()

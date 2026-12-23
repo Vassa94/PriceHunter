@@ -319,3 +319,26 @@ def test_case_7_god_gundam_and_alert_deduplication(tmp_path: Path):
         )
     third = engine.evaluate_kit(kit_id)
     assert any(a["alert_type"] in ("msrp_drop", "deal_vs_ar") for a in third)
+
+
+def test_case_8_mandarake_multiple_branches_same_price_emits_single_alert(tmp_path: Path):
+    """3 sucursales de Mandarake con Sinanju Stein a ¥2.000 emiten 1 sola alerta msrp_drop (no 3 duplicadas)."""
+    db, fx = _setup_db(tmp_path)
+    kit_id = 0
+    for branch_id, branch_name in (("md_nakano", "Mandarake Nakano"), ("md_sahra", "Mandarake Sahra"), ("md_kokura", "Mandarake Kokura")):
+        kit_id, _ = _insert_listing(
+            db,
+            fx,
+            kit_name_part="Sinanju Stein",
+            store_slug="mandarake",
+            external_id=branch_id,
+            title="HGUC 1/144 Sinanju Stein (Narrative Ver.)",
+            price=2000,
+            seller_name=branch_name,
+        )
+
+    engine = AlertEngine(db)
+    alerts = engine.evaluate_kit(kit_id)
+    msrp_alerts = [a for a in alerts if a["alert_type"] == "msrp_drop"]
+    assert len(msrp_alerts) == 1
+
