@@ -525,16 +525,23 @@ class ScanService:
                 "listings_found": 0,
             }
 
-            sem = asyncio.Semaphore(4)
-            english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify"}
+            sem = asyncio.Semaphore(3)
+            english_jp_adapters = {"hlj", "surugaya_en", "amazon_jp", "shopify"}
 
-            async def _fetch_store(client: httpx.AsyncClient, store: dict[str, Any], query: str, *, jan_code: str = ""):
+            async def _fetch_store(
+                client: httpx.AsyncClient,
+                store: dict[str, Any],
+                query: str,
+                *,
+                jan_code: str = "",
+                fallback_query: str = "",
+            ):
                 connector = get_connector(store, proxy_name=proxy_name)
-                per_store_timeout = 55.0 if connector.config.get("apify_token") else 16.0
+                per_store_timeout = 55.0 if connector.config.get("apify_token") else 18.0
                 jan_clean = "".join(ch for ch in str(jan_code or "") if ch.isdigit())
                 use_jan_first = (
                     len(jan_clean) == 13
-                    and store["adapter"] in ("surugaya_jp", "surugaya_en", "mandarake", "jdirect_shopping")
+                    and store["adapter"] in ("surugaya_jp", "surugaya_en", "jdirect_shopping")
                 )
                 eff_query = jan_clean if use_jan_first else query
                 async with sem:
@@ -546,6 +553,11 @@ class ScanService:
                         if not raw_listings and use_jan_first and query != eff_query:
                             raw_listings = await asyncio.wait_for(
                                 connector.search(client, query, max_results=10),
+                                timeout=per_store_timeout,
+                            )
+                        if not raw_listings and fallback_query and fallback_query != query:
+                            raw_listings = await asyncio.wait_for(
+                                connector.search(client, fallback_query, max_results=10),
                                 timeout=per_store_timeout,
                             )
                         self._mark_store_status(store["id"], "ok", "")
@@ -624,7 +636,9 @@ class ScanService:
                         else:
                             failed_global_stores.add(s_id)
 
-                # Fase 2: Cruce local de toda la Watchlist contra el caché global (0 HTTP en escaneos masivos)
+                # Fase 2: Cruce local de toda la Watchlist contra el caché global + goteo puntual cacheado en JP parciales
+                global_punctual_budget: dict[int, int] = {}
+                max_global_punctual_per_store = 8
                 for kit_idx, kit in enumerate(kits):
                     self.progress["current_kit"] = kit["name"]
                     queries_jp = json.loads(kit.get("queries_jp") or "[]")
@@ -667,35 +681,57 @@ class ScanService:
                                 max_results=10,
                                 identities=ident_map,
                             )
-                            # Consulta puntual SOLO en escaneo individual de 1 kit cuando el barrido parcial no lo trajo ni fue ya consultado
+                            # Consulta puntual cacheada cuando el barrido parcial no trajo el kit:
+                            # - Mercado Libre SerpApi: SOLO en escaneo individual (kit_id is not None) para cuidar créditos mensuales.
+                            # - Tiendas JP parciales gratuitas (Mandarake/Solaris/HLJ/Suruga-ya/Amazon JP): también en escaneo global
+                            #   con goteo acotado (máx 8 kits nuevos por tienda/corrida) y caché negativa de 6h para no saturar.
                             if (
                                 not matched
-                                and kit_id is not None
                                 and s_id not in complete_catalog_stores
                                 and s_id not in blocked_stores
                             ):
                                 if store["adapter"] == "mercadolibre_ar":
-                                    conn_ml = get_connector(store, proxy_name=proxy_name)
-                                    if isinstance(conn_ml, MercadoLibreARConnector) and conn_ml.get_provider() == "serpapi":
-                                        query = queries_ar[0]
-                                        ml_meta = self._load_ml_sweep_cache()
-                                        ml_ttl = max(1.0, float(conn_ml.config.get("sweep_interval_hours") or 12.0))
-                                        if force_refresh or not self._is_punctual_query_cached(ml_meta, query, ml_ttl):
-                                            tasks.append(_fetch_store(client, store, query))
-                                            continue
-                                else:
+                                    if kit_id is not None:
+                                        conn_ml = get_connector(store, proxy_name=proxy_name)
+                                        if isinstance(conn_ml, MercadoLibreARConnector) and conn_ml.get_provider() == "serpapi":
+                                            query = queries_ar[0]
+                                            ml_meta = self._load_ml_sweep_cache()
+                                            ml_ttl = max(1.0, float(conn_ml.config.get("sweep_interval_hours") or 12.0))
+                                            if force_refresh or not self._is_punctual_query_cached(ml_meta, query, ml_ttl):
+                                                tasks.append(_fetch_store(client, store, query))
+                                                continue
+                                elif store["adapter"] != "mercari_jp" and (
+                                    kit_id is not None
+                                    or (
+                                        store["region"] == "JP"
+                                        and global_punctual_budget.get(s_id, 0) < max_global_punctual_per_store
+                                    )
+                                ):
+                                    fallback_q = ""
                                     if store["region"] == "AR":
                                         query = queries_ar[0]
                                     elif store["adapter"] in english_jp_adapters:
                                         query = queries_en[0]
                                     else:
                                         query = queries_jp[0]
+                                        if store["adapter"] == "mandarake" and queries_en:
+                                            fallback_q = queries_en[0]
                                     conn_chk = get_connector(store, proxy_name=proxy_name)
                                     cached_meta = self._load_store_catalog_cache(s_id)
                                     if force_refresh or not self._is_punctual_query_cached(
                                         cached_meta, query, conn_chk.get_cache_hours()
                                     ):
-                                        tasks.append(_fetch_store(client, store, query, jan_code=str(kit.get("jan_code") or "")))
+                                        if kit_id is None:
+                                            global_punctual_budget[s_id] = global_punctual_budget.get(s_id, 0) + 1
+                                        tasks.append(
+                                            _fetch_store(
+                                                client,
+                                                store,
+                                                query,
+                                                jan_code=str(kit.get("jan_code") or ""),
+                                                fallback_query=fallback_q,
+                                            )
+                                        )
                                         continue
 
                             swept_results.append((store, matched, None, s_id in complete_catalog_stores))
@@ -719,6 +755,8 @@ class ScanService:
                     for store, raw_listings, err_msg, is_authoritative in batch_results:
                         if err_msg:
                             errors.append(err_msg)
+                            if "bloqueo" in err_msg.lower() or "anti-bot" in err_msg.lower():
+                                blocked_stores.add(int(store["id"]))
                             continue
                         s_id = int(store["id"])
                         ok_store_complete[s_id] = is_authoritative
