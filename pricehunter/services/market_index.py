@@ -269,7 +269,9 @@ class MarketIndexService:
                 ars_base = self._to_ars_base(item.price_original, item.currency, fx_eff)
 
                 ident = ident_by_ext.get(ext_id)
-                is_valid = not is_accessory_or_tool(item.title)
+                from pricehunter.services.ai_classifier import detect_multipack
+
+                is_valid = (not is_accessory_or_tool(item.title)) and (not detect_multipack(item.title))
 
                 # Tier 1: identidad confirmada por Gemini (texto o Visión)
                 if ident is not None:

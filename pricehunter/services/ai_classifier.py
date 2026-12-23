@@ -132,6 +132,23 @@ DISTINCT_VARIANT_MARKERS: tuple[str, ...] = (
     "converge",
 )
 
+# Detector de packs múltiples / bundles / lotes (ej. "(x2)", "2個セット", "Set of 2", "Pack x2")
+# Evita falsos positivos con códigos de modelos como "Crossbone X2", "RX-78-2" o "Ver. 2.0".
+MULTIPACK_RE = re.compile(
+    r"(?:\(\s*[x×]\s*[2-9]\s*\))"
+    r"|(?:[2-9]\s*(?:個|体|箱|点|機|つ)セット)"
+    r"|(?:\b(?:set|pack|lot|bundle|combo)\s*(?:of|de|x|×)?\s*[2-9]\b)"
+    r"|(?:\b[2-9]\s*(?:-|\s)?(?:pack|packs|unidades|cajas|kits)\b)"
+    r"|(?:\blote\s*(?:de\s*)?[2-9]\b)",
+    re.I,
+)
+
+
+def detect_multipack(title: str) -> str | None:
+    """Devuelve el texto del marcador de pack múltiple si el título vende 2+ unidades juntas."""
+    m = MULTIPACK_RE.search(title or "")
+    return m.group(0).strip() if m else None
+
 
 class CompactVerdict(BaseModel):
     i: int = Field(description="Índice del listado.")
@@ -302,7 +319,19 @@ def heuristic_evaluate(kit: dict[str, Any], listing: RawListing, store_region: s
                 reason=f"Excluido: '{ex}'",
             )
 
-    # 4b. Detector genérico de serie/edición distinta (ej. 'GQ' de GQuuuuuuX vs HGUC Revive, 'The Origin', 'MGSD', 'Ver.Ka', etc.)
+    # 4b. Detector de packs múltiples / bundles (ej. "(x2)" en Amazon JP o "2個セット") para no distorsionar precio unitario ni flete
+    mp_match = detect_multipack(listing.title)
+    if mp_match and not detect_multipack(str(kit.get("name") or "")):
+        return ListingEvaluation(
+            is_match=False,
+            is_authentic_bandai=is_authentic,
+            condition=condition,
+            seller_type=seller_type,
+            confidence=0.95,
+            reason=f"Pack múltiple / lote ({mp_match}) — no es unidad individual",
+        )
+
+    # 4c. Detector genérico de serie/edición distinta (ej. 'GQ' de GQuuuuuuX vs HGUC Revive, 'The Origin', 'MGSD', 'Ver.Ka', etc.)
     kit_name_norm = f" {_normalize_tokens(str(kit.get('name') or ''))} "
     title_padded = f" {title_norm} "
     for marker in DISTINCT_VARIANT_MARKERS:

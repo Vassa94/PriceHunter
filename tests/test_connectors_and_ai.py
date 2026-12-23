@@ -1007,3 +1007,31 @@ def test_sanitize_query_plan_strips_hallucinated_jan_and_generic_exclusions():
     assert clean.excluded_keywords == ["rud-ro.a", "cal-re.a", "metal build"]
 
 
+def test_multipack_bundle_detection_filters_x2_but_allows_model_codes():
+    """Detecta bundles (x2) / 2個セット / Set of 2 sin falsos positivos en Crossbone X2 o Ver. 2.0."""
+    from pricehunter.services.ai_classifier import detect_multipack, heuristic_evaluate
+
+    assert detect_multipack("Bandai Spirits HG Gundam Aerial, 1/144 Scale Plastic Model (x2)") == "(x2)"
+    assert detect_multipack("HG 1/144 ガンダムエアリアル 2個セット") == "2個セット"
+    assert detect_multipack("Gundam Aerial HG Set of 2") == "Set of 2"
+    assert detect_multipack("Pack x2 Gundam Aerial Bandai") == "Pack x2"
+    # No debe disparar falsos positivos en códigos de modelos reales
+    assert detect_multipack("RG 1/144 Crossbone Gundam X2") is None
+    assert detect_multipack("RG 1/144 RX-78-2 Gundam Ver. 2.0") is None
+    assert detect_multipack("HG 1/144 Gundam Aerial") is None
+
+    kit = {"name": "HG 1/144 Gundam Aerial", "grade": "HG", "scale": "1/144", "required_keywords": ["aerial"]}
+    bundle = RawListing(
+        external_id="B0BUNDLE",
+        title="Bandai Spirits HG Mobile Suit Gundam Witch of Mercury Gundam Aerial, 1/144 Scale, Color-Coded Plastic Model (x2)",
+        url="https://amazon.co.jp/dp/B0BUNDLE",
+        price_original=2562,
+        currency="JPY",
+    )
+    ev = heuristic_evaluate(kit, bundle, "JP")
+    assert ev.is_match is False
+    assert ev.confidence >= 0.90
+    assert "Pack múltiple" in ev.reason
+
+
+
