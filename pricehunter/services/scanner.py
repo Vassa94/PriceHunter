@@ -637,8 +637,25 @@ class ScanService:
                             failed_global_stores.add(s_id)
 
                 # Fase 2: Cruce local de toda la Watchlist contra el caché global + goteo puntual cacheado en JP parciales
+                # Priorizar los kits que tienen 0 coincidencias en caché para que el cupo puntual JP vaya primero a kits sin stock
                 global_punctual_budget: dict[int, int] = {}
-                max_global_punctual_per_store = 8
+                max_global_punctual_per_store = 12
+
+                def _quick_cache_hits(k_row: dict[str, Any]) -> int:
+                    hits_cnt = 0
+                    q_ar_l = json.loads(k_row.get("queries_ar") or "[]")
+                    q_ar0 = q_ar_l[0] if q_ar_l else ""
+                    for s_row in stores:
+                        sid = int(s_row["id"])
+                        if sid in store_catalogs and MercadoLibreARConnector.match_catalog_for_kit(
+                            store_catalogs[sid], k_row, query_ar=q_ar0, max_results=1
+                        ):
+                            hits_cnt += 1
+                    return hits_cnt
+
+                if kit_id is None and len(kits) > 1:
+                    kits.sort(key=_quick_cache_hits)
+
                 for kit_idx, kit in enumerate(kits):
                     self.progress["current_kit"] = kit["name"]
                     queries_jp = json.loads(kit.get("queries_jp") or "[]")
