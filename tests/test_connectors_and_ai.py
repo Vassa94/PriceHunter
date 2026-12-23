@@ -979,3 +979,31 @@ def test_scanner_skips_irrelevant_missing_term_noise_in_listings(tmp_path):
     )
     assert lid_var > 0
 
+
+def test_sanitize_query_plan_strips_hallucinated_jan_and_generic_exclusions():
+    """El optimizador IA nunca devuelve JAN alucinado ni excluye 'gundam'/'bandai'/grado propio."""
+    from pricehunter.services.ai_classifier import AIClassifier, QueryPlan
+
+    dirty = QueryPlan(
+        official_name="HG 1/144 Black Knight Squad Shi-ve.A",
+        mold_year=2024,
+        selection_reason="Kit HGCE de Gundam SEED Freedom",
+        query_jp="HG 1/144 ブラックナイトスコードシヴァ",
+        query_en="HG 1/144 Black Knight Squad Shi-ve.A",
+        query_ar="Black Knight Squad Shi-ve.A",
+        grade="HG",
+        scale="1/144",
+        box_tier="small",
+        jan_code="4543112818296",
+        required_keywords=["black knight", "shi-ve.a"],
+        excluded_keywords=["rud-ro.a", "cal-re.a", "gundam", "Bandai", "HG", "seed freedom", "metal build"],
+    )
+    clean = AIClassifier._sanitize_query_plan(dirty)
+    assert clean.jan_code == ""
+    assert "gundam" not in [x.lower() for x in clean.excluded_keywords]
+    assert "bandai" not in [x.lower() for x in clean.excluded_keywords]
+    assert "hg" not in [x.lower() for x in clean.excluded_keywords]
+    assert "seed freedom" not in [x.lower() for x in clean.excluded_keywords]
+    assert clean.excluded_keywords == ["rud-ro.a", "cal-re.a", "metal build"]
+
+

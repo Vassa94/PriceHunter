@@ -2153,11 +2153,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     f.elements.namedItem("queries_ar").value = p.query_ar;
     f.elements.namedItem("required_keywords").value = (p.required_keywords || []).join(", ");
     f.elements.namedItem("excluded_keywords").value = (p.excluded_keywords || []).join(", ");
-    if (f.elements.namedItem("jan_code") && p.jan_code) {
-      f.elements.namedItem("jan_code").value = p.jan_code;
+    const janField = f.elements.namedItem("jan_code");
+    if (janField && !janField.value.trim() && p.jan_code) {
+      janField.value = p.jan_code;
     }
-    if (res.official_msrp && res.official_msrp.msrp_jpy) {
-      document.getElementById("kit-msrp-input").value = res.official_msrp.msrp_jpy;
+    const msrpInput = document.getElementById("kit-msrp-input");
+    const curMsrp = Number(msrpInput?.value || 0);
+    if (msrpInput && curMsrp <= 0 && res.official_msrp && res.official_msrp.msrp_jpy) {
+      msrpInput.value = res.official_msrp.msrp_jpy;
     }
     toast(`Listo (${res.source}${res.tokens_used ? " · " + res.tokens_used + " tok" : " · 0 tok"})`);
   });

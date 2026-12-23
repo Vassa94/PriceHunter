@@ -80,25 +80,87 @@ async def lookup_official_msrp(
             return None
 
         soup = BeautifulSoup(r.text, "lxml")
-        candidates: list[tuple[str, str, str]] = []
-        for card in soup.select(".search-widget-block")[:8]:
+        q_low = q.lower()
+        q_grade = ""
+        for g_key, g_pat in (
+            ("PG", r"\bpg\b|perfect grade"),
+            ("MG", r"\bmg\b|\bmgex\b|master grade"),
+            ("RG", r"\brg\b|real grade"),
+            ("HG", r"\bhg\w*\b|high grade"),
+            ("FM", r"\bfm\b|full mechanics"),
+            ("SD", r"\bsd\b|\bmgsd\b"),
+            ("EG", r"\beg\b|entry grade"),
+        ):
+            if re.search(g_pat, q_low):
+                q_grade = g_key
+                break
+
+        min_msrp_by_grade = {"PG": 10000, "MG": 2500, "FM": 2500, "RG": 2000, "HG": 700, "SD": 500, "EG": 500}
+        min_expected_msrp = min_msrp_by_grade.get(q_grade, 500)
+
+        q_tokens = {
+            t
+            for t in re.sub(r"[^a-z0-9]+", " ", q_low).split()
+            if len(t) >= 2 and t not in {"bandai", "gundam", "gunpla", "144", "100", "60", "model", "kit", "hg", "hguc", "hgce", "rg", "mg", "pg", "ver"}
+        }
+        accessory_ban = (
+            "decal",
+            "magazine",
+            "book",
+            "marker",
+            "base",
+            "stand",
+            "etching",
+            "metal",
+            "resin",
+            "effect",
+            "expansion",
+            "weapon",
+            "led",
+            "paint",
+            "hws",
+            "funnel",
+            "parts",
+            "detail up",
+        )
+        other_grade_pats = {
+            "PG": r"\b(?:hg\w*|rg|mg|sd|eg)\b",
+            "MG": r"\b(?:hg\w*|rg|pg|sd|eg|1/144)\b",
+            "RG": r"\b(?:hg\w*|mg|pg|sd|eg|1/100)\b",
+            "HG": r"\b(?:rg|mg|pg|sd|eg|1/100)\b",
+            "FM": r"\b(?:hg\w*|rg|pg|sd|eg|1/144)\b",
+        }
+
+        candidates: list[tuple[int, str, str, str]] = []
+        for card in soup.select(".search-widget-block")[:10]:
             link = card.select_one(".product-item-name a")
             stock_div = card.select_one("div[id$='_stock']")
             if not link or not stock_div or not stock_div.get("id"):
                 continue
             title = link.get_text(" ", strip=True)
             low = title.lower()
-            # Descartar decals/herramientas/revistas al buscar MSRP de un kit
-            if any(w in low for w in ("decal", "magazine", "book", "marker", "base", "stand")):
+            # Descartar decals/herramientas/accesorios/expansiones al buscar MSRP de un kit (salvo que el query los pida)
+            if any(w in low and w not in q_low for w in accessory_ban):
+                continue
+            if q_grade in other_grade_pats and re.search(other_grade_pats[q_grade], low):
+                continue
+            if q_grade == "MG" and "mg" not in low and "1/100" not in low and "master grade" not in low:
+                continue
+            if q_grade == "RG" and "rg" not in low and "real grade" not in low:
+                continue
+            t_tokens = set(re.sub(r"[^a-z0-9]+", " ", low).split())
+            overlap = len(q_tokens & t_tokens)
+            if q_tokens and overlap == 0:
                 continue
             code = stock_div["id"].rsplit("_stock", 1)[0]
             href = "https://www.hlj.com" + str(link.get("href") or "")
-            candidates.append((code, title, href))
+            candidates.append((overlap, code, title, href))
 
         if not candidates:
             return None
 
-        codes = [c[0] for c in candidates]
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        codes = [c[1] for c in candidates]
         rp = await http.get(
             "https://www.hlj.com/search/livePrice/",
             params={"item_codes": ",".join(codes)},
@@ -108,7 +170,7 @@ async def lookup_official_msrp(
             return None
 
         prices = rp.json()
-        for code, title, href in candidates:
+        for _score, code, title, href in candidates:
             info = prices.get(code) or {}
             # JPYprice en HLJ corresponde al precio de lista oficial Bandai en Japón (MSRP)
             raw_msrp = info.get("JPYprice")
@@ -118,7 +180,7 @@ async def lookup_official_msrp(
                 msrp = int(float(str(raw_msrp).replace(",", "")))
             except ValueError:
                 continue
-            if msrp >= 500:
+            if msrp >= min_expected_msrp:
                 return {
                     "title": title,
                     "msrp_jpy": msrp,

@@ -472,6 +472,50 @@ class AIClassifier:
         return None, "heuristic_fallback"
 
     # --- 1. Optimizador de textos de búsqueda por plataforma (cacheado permanentemente) ---
+    @staticmethod
+    def _sanitize_query_plan(plan: QueryPlan) -> QueryPlan:
+        """Evita alucinaciones de código JAN y palabras genéricas tóxicas en excluded_keywords."""
+        # Los LLMs inventan códigos de barras JAN-13 con frecuencia; dejar JAN solo para fuentes verificadas/manuales
+        plan.jan_code = ""
+        forbidden_excl = {
+            "gundam",
+            "gunpla",
+            "bandai",
+            "bandai spirits",
+            "spirits",
+            "model",
+            "kit",
+            "model kit",
+            "plastic",
+            "plastic model",
+            "mobile suit",
+            "seed",
+            "seed freedom",
+            "witch from mercury",
+            "iron-blooded orphans",
+            "ibo",
+            "wfm",
+            "uc",
+            str(plan.grade or "").strip().lower(),
+        }
+        name_tokens = set(_normalize_tokens(plan.official_name or "").split())
+        cleaned_excl: list[str] = []
+        seen: set[str] = set()
+        for kw in plan.excluded_keywords or []:
+            k = str(kw or "").strip()
+            k_low = k.lower()
+            if not k or k_low in seen:
+                continue
+            if k_low in forbidden_excl:
+                continue
+            # No excluir palabras que forman parte del propio nombre oficial del kit
+            if k_low in name_tokens and len(k_low) >= 3:
+                continue
+            seen.add(k_low)
+            cleaned_excl.append(k)
+        plan.excluded_keywords = cleaned_excl
+        return plan
+
     async def optimize_search_queries_async(self, kit_name: str) -> tuple[QueryPlan, str]:
         return await asyncio.to_thread(self.optimize_search_queries, kit_name)
 
@@ -486,7 +530,7 @@ class AIClassifier:
             row = conn.execute("SELECT result_json, model_used FROM ai_query_cache WHERE query_key = ?", (cache_key,)).fetchone()
         if row:
             try:
-                cached_plan = QueryPlan.model_validate_json(row["result_json"])
+                cached_plan = self._sanitize_query_plan(QueryPlan.model_validate_json(row["result_json"]))
                 if cached_plan.official_name and cached_plan.selection_reason:
                     return cached_plan, f"cache:{row['model_used']}"
             except Exception:
@@ -517,13 +561,13 @@ class AIClassifier:
             "- query_ar: SOLO 2 o 3 palabras núcleo del nombre SIN escala ('1/144', '1/100') y SIN prefijos raros (ej: 'Gurren Lagann', 'RX-78-2', 'Gundam Epyon', 'Gundam Aerial'), porque Tiendanube/PrestaShop/WooCommerce fallan si una palabra sobra.\n"
             "- grade (HG/RG/MG/PG/FM/SD/30MM o OTHER si no es Gunpla), scale ('1/144', '1/100', '1/60' o 'N/A'), "
             "box_tier ('small' para HG 1/144 estándar como Aerial/Calibarn/Schwarzette/Immortal Justice, 'medium' para RG estándar o HG grandes, 'large' para MG estándar o RG grandes como Sazabi/Nu, 'xl' para PG/MG muy grandes), "
-            "jan_code (código de barras JAN de 13 dígitos Bandai SOLO si lo conocés con 100% certeza, si no dejalo vacío; NUNCA inventes dígitos), "
-            "required_keywords (2-3 palabras clave reales del modelo), excluded_keywords (otras escalas/grados, decals, metal parts, variantes distintas como 'hi-nu'/'hi-ν' cuando se busca 'nu gundam')."
+            "jan_code (dejalo siempre vacío ''), "
+            "required_keywords (2-3 palabras clave reales del modelo), excluded_keywords (SOLO otras escalas/grados, decals, metal parts y variantes distintas como 'hi-nu'/'hi-ν' cuando se busca 'nu gundam'; NUNCA pongas 'gundam', 'bandai', 'gunpla' ni el nombre de la serie en excluded_keywords)."
         )
         text, model_used = self._invoke_with_fallback(prompt, QueryPlan.model_json_schema(), cfg)
         if text:
             try:
-                plan = QueryPlan.model_validate_json(text)
+                plan = self._sanitize_query_plan(QueryPlan.model_validate_json(text))
                 with self.db.connect() as conn:
                     conn.execute(
                         "INSERT OR REPLACE INTO ai_query_cache (query_key, result_json, model_used, created_at) VALUES (?, ?, ?, ?)",
