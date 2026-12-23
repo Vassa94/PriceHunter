@@ -1051,5 +1051,32 @@ def test_preserve_base_query_params_keeps_wix_filters_on_rel_next():
     assert "page=9" not in merged
 
 
+def test_market_index_resolves_mg_144_hguc_typo_and_standardizes_names():
+    """'BANDAI MG 1/144 HGUC GM SNIPER II' se clasifica como HG 1/144 (no MG) y estandariza nombres."""
+    from pricehunter.services.market_index import canonicalize_title
+
+    ck1, name1, g1, s1 = canonicalize_title("BANDAI MG 1/144 HGUC GM SNIPER II MODEL KIT")
+    assert g1 == "HG"
+    assert s1 == "1/144"
+    assert ck1 == "hg|gm|ii|sniper"
+    assert name1 == "HG 1/144 GM Sniper II"
+
+    ck2, name2, g2, s2 = canonicalize_title("Bandai Mg 1/100 Gundam Rx-79g")
+    assert g2 == "MG"
+    assert s2 == "1/100"
+    assert name2 == "MG 1/100 Gundam RX-79G"
+
+    ck3, name3, g3, s3 = canonicalize_title("Bandai MG Char's Counterattack Hi-Nu Gundam Ver.Ka 1/100")
+    assert g3 == "MG"
+    assert s3 == "1/100"
+    assert name3 == "MG 1/100 Hi-Nu Gundam Ver.Ka"
+
+    ck4, name4, g4, s4 = canonicalize_title("FIGURA GUNDAM SD EX-STANDARD - MOBILE SUIT RX-78-2 GUNDAM")
+    assert g4 == "SD"
+    assert s4 == "N/A"
+    assert name4 == "SD EX-Standard RX-78-2 Gundam"
+
+
+
 
 

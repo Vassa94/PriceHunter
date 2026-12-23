@@ -111,19 +111,186 @@ def is_accessory_or_tool(title: str) -> bool:
     return any(w in low or w in raw_low for w in _NOISE_PATTERNS)
 
 
+# Siglas y tokens que deben conservar mayúsculas / formato oficial en el nombre estandarizado
+_UPPERCASE_TOKENS = {
+    "gm", "ew", "uc", "ms", "msv", "gto", "nt", "cca", "ibo", "wfm", "hws", "fa",
+    "zz", "f91", "gp01", "gp02", "gp03", "gp04", "ex", "sd", "sdcs", "sdex", "mgsd",
+    "mgex", "hg", "rg", "mg", "pg", "eg", "fg", "fm", "ii", "iii", "iv", "vi", "vii",
+    "viii", "ix", "xi", "xii", "mk", "mk-ii", "mk-iii", "rx", "z", "x", "v", "g",
+    "30mm", "30ms", "30mf", "hmm", "eva", "ac",
+}
+_SPECIAL_CASE_TOKENS = {
+    "verka": "Ver.Ka",
+    "ver.ka": "Ver.Ka",
+    "ver20": "Ver. 2.0",
+    "ver.2.0": "Ver. 2.0",
+    "2.0": "2.0",
+    "ver15": "Ver. 1.5",
+    "ver.1.5": "Ver. 1.5",
+    "ver30": "Ver. 3.0",
+    "ver.3.0": "Ver. 3.0",
+    "ex-standard": "EX-Standard",
+    "hi-nu": "Hi-Nu",
+    "hi-v": "Hi-Nu",
+    "shi-ve.a": "Shi-ve.A",
+    "rud-ro.a": "Rud-ro.A",
+    "cal-re.a": "Cal-re.A",
+    "gquuuuuux": "GQuuuuuuX",
+    "mk-ii": "Mk-II",
+    "mk-iii": "Mk-III",
+    "mkii": "Mk-II",
+    "p-bandai": "P-Bandai",
+}
+
+_DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\(\s*\d{6,8}\s*\)", re.I), " "),
+    (re.compile(r"(?:^|\s)(?:#|no\.?\s*)\d{1,3}\b\s*[-–:|]?", re.I), " "),
+    (re.compile(r"\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
+    (re.compile(r"\b(?:mobile\s+suit\s+gundam|mobile\s+suit)\b", re.I), " "),
+    (re.compile(r"\b(?:the\s+)?witch\s+from\s+mercury\b", re.I), " "),
+    (re.compile(r"\biron[\s\-]+blooded\s+orphans\b", re.I), " "),
+    (re.compile(r"\b(?:gundam\s+)?seed\s+freedom\b", re.I), " "),
+    (re.compile(r"\b(?:gundam\s+)?seed\s+destiny\b", re.I), " "),
+    (re.compile(r"\bgundam\s+seed\b", re.I), " "),
+    (re.compile(r"\bgundam\s+wing\b", re.I), " "),
+    (re.compile(r"\bchar['’]?s\s+counterattack\b", re.I), " "),
+    (re.compile(r"\bendless\s+waltz\b", re.I), " EW "),
+    (re.compile(r"\b(?:color[\s\-]+(?:coded|separated)|plastic\s+model(?:\s+kit)?|model\s+kit|action\s+figure)\b", re.I), " "),
+    (re.compile(r"\b(?:gunpla|plamo|maqueta|figuras?|muneco|para\s+armar|sin\s+armar|original|nuevo|nueva|importado|disponible|en\s+stock|scale|escala)\b", re.I), " "),
+    (re.compile(r"\b1\s*[:/]\s*(?:144|100|60|72|48)\b", re.I), " "),
+    (
+        re.compile(
+            r"\b(?:hguc|hgce|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade|"
+            r"rg|real\s+grade|mgex|mgsd|mg|master\s+grade|pgu|pg|perfect\s+grade|"
+            r"full\s+mechanics|fm|entry\s+grade|eg|first\s+grade|fg|sdex|sdcs|sdw|sd)\b",
+            re.I,
+        ),
+        " ",
+    ),
+    (re.compile(r"\bver\.?\s*ka\b", re.I), " Ver.Ka "),
+    (re.compile(r"\bver\.?\s*2\.0\b", re.I), " Ver. 2.0 "),
+    (re.compile(r"\bver\.?\s*1\.5\b", re.I), " Ver. 1.5 "),
+    (re.compile(r"\bver\.?\s*3\.0\b", re.I), " Ver. 3.0 "),
+    (re.compile(r"\bex[\s\-]+standard\b", re.I), " EX-Standard "),
+)
+
+
 def extract_grade_and_scale(title: str) -> tuple[str, str]:
     raw = str(title or "")
-    grade = ""
-    scale = ""
-    for g_code, def_scale, pat in _GRADE_PATTERNS:
-        if pat.search(raw):
-            grade = g_code
-            scale = def_scale
-            break
     m_sc = re.search(r"\b1\s*[:/]\s*(144|100|60|72|48)\b", raw)
-    if m_sc:
-        scale = f"1/{m_sc.group(1)}"
-    return grade or "OTHER", scale or "N/A"
+    explicit_scale = f"1/{m_sc.group(1)}" if m_sc else ""
+
+    matches: list[tuple[str, str, str]] = []
+    for g_code, def_scale, pat in _GRADE_PATTERNS:
+        m = pat.search(raw)
+        if m:
+            matches.append((g_code, def_scale, m.group(0).lower()))
+
+    if not matches:
+        return "OTHER", explicit_scale or "N/A"
+
+    # Si aparecen grados contradictorios (ej. typo de tienda "BANDAI MG 1/144 HGUC GM SNIPER II"),
+    # priorizar el grado físicamente compatible con la escala explícita (1/144 -> HG/RG/EG, 1/100 -> MG/FM)
+    # y sub-grados específicos (HGUC/HGCE/MGEX/MGSD) sobre siglas genéricas sueltas.
+    chosen_grade, chosen_scale = matches[0][0], matches[0][1]
+    if len(matches) > 1:
+        specific_subgrades = {"hguc", "hgce", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd", "hgbdr", "hggq", "mgex", "mgsd", "sdcs", "sdex", "pgu"}
+
+        def _rank(item: tuple[str, str, str]) -> tuple[int, int]:
+            g_c, d_sc, tok = item
+            scale_ok = 1 if (explicit_scale and d_sc == explicit_scale) else 0
+            is_spec = 1 if tok in specific_subgrades else 0
+            return (scale_ok, is_spec)
+
+        best = max(matches, key=_rank)
+        chosen_grade, chosen_scale = best[0], best[1]
+
+    final_scale = explicit_scale or chosen_scale or "N/A"
+    return chosen_grade or "OTHER", final_scale
+
+
+def _format_gunpla_word(word: str) -> str:
+    clean = word.strip()
+    if not clean:
+        return ""
+    # Conservar signos envolventes como paréntesis o corchetes
+    lead = ""
+    trail = ""
+    while clean and clean[0] in "([\"'":
+        lead += clean[0]
+        clean = clean[1:]
+    while clean and clean[-1] in ")]\"',:;!?.":
+        trail = clean[-1] + trail
+        clean = clean[:-1]
+    if not clean:
+        return lead + trail
+
+    low = clean.lower()
+    if low in _SPECIAL_CASE_TOKENS:
+        return f"{lead}{_SPECIAL_CASE_TOKENS[low]}{trail}"
+    if low in _UPPERCASE_TOKENS:
+        return f"{lead}{clean.upper()}{trail}"
+    # Códigos alfanuméricos tipo RX-78-2, RX-79G, MSN-04, ASW-G-08, ZGMF-X10A, MS-06S
+    if re.match(r"^[a-z]{1,4}\-?[0-9][a-z0-9\-]*$", low) or (
+        "-" in clean and any(ch.isdigit() for ch in clean)
+    ):
+        return f"{lead}{clean.upper()}{trail}"
+    # Mantener guiones con capitalización por segmento (ej. "Hi-Nu", "Strike-Freedom", "Beguir-Pente")
+    if "-" in clean:
+        parts = [_format_gunpla_word(p) for p in clean.split("-")]
+        return f"{lead}{'-'.join(parts)}{trail}"
+    # Palabra normal
+    return f"{lead}{clean[0].upper()}{clean[1:].lower()}{trail}"
+
+
+def standardize_display_name(raw_title: str, grade: str, scale: str) -> str:
+    """Estandariza el título de tienda al formato uniforme '[GRADO] [ESCALA] [Nombre limpio]' (0 tokens IA)."""
+    raw = " ".join(str(raw_title or "").strip().split())
+    if not raw:
+        return ""
+
+    # Si el título es mayormente japonés/CJK sin suficientes caracteres latinos, limpiar mínimo y devolver
+    latin_chars = len(re.findall(r"[A-Za-z]", raw))
+    cjk_chars = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff]", raw))
+    if cjk_chars > 4 and latin_chars < 4:
+        prefix = f"{grade} {scale}" if grade != "OTHER" and scale != "N/A" else (grade if grade != "OTHER" else "")
+        return f"{prefix} {raw}".strip()[:120]
+
+    body = raw
+    for pat, repl in _DISPLAY_NOISE_PATTERNS:
+        body = pat.sub(repl, body)
+    # Limpiar puntuación huérfana y espacios múltiples
+    body = re.sub(r"[\|\·/]+", " ", body)
+    body = re.sub(r"\s*[-–—]+\s*(?=$|\s*[-–—])", " ", body)
+    body = re.sub(r"(?:^|\s)[-–—]+\s+", " ", body)
+    body = re.sub(r"\(\s*\)", " ", body)
+    body = re.sub(r"\s{2,}", " ", body).strip(" -–—,:;·|/")
+
+    # Formatear palabra por palabra y quitar duplicados consecutivos (ej. "Gundam Gundam")
+    formatted_words: list[str] = []
+    for w in body.split():
+        fw = _format_gunpla_word(w)
+        if not fw:
+            continue
+        if formatted_words and formatted_words[-1].lower() == fw.lower():
+            continue
+        formatted_words.append(fw)
+
+    # Si "Gundam" aparece repetido en el título (ej. "Gundam EX-Standard RX-78-2 Gundam"), quitar el primero redundante
+    gundam_idxs = [idx for idx, w in enumerate(formatted_words) if w.lower() == "gundam"]
+    if len(gundam_idxs) > 1 and gundam_idxs[0] == 0:
+        formatted_words.pop(0)
+
+    clean_body = " ".join(formatted_words).strip(" -–—,:;·|/")
+    if len(clean_body) < 2:
+        clean_body = raw
+
+    if grade and grade != "OTHER":
+        prefix = f"{grade} {scale}" if (scale and scale != "N/A") else grade
+        # Evitar repetir el grado si ya quedó al inicio
+        if not clean_body.lower().startswith(grade.lower() + " "):
+            return f"{prefix} {clean_body}".strip()[:120]
+    return clean_body[:120]
 
 
 def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, str, str]:
@@ -188,10 +355,8 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
     sorted_tokens = sorted(kept)[:6]
     key = f"{grade.lower()}|{'|'.join(sorted_tokens)}"
 
-    # Construir un nombre legible limpio
-    clean_display = re.sub(r"\(\s*\d{6,8}\s*\)", "", raw)
-    clean_display = re.sub(r"\b(?:bandai\s+spirits|bandai\s+namco|model\s+kit|para\s+armar|original|nuevo)\b", "", clean_display, flags=re.I)
-    clean_display = re.sub(r"\s{2,}", " ", clean_display).strip(" -–|·/")
+    # Construir nombre estandarizado uniforme '[GRADO] [ESCALA] [Nombre limpio]'
+    clean_display = standardize_display_name(raw, grade, scale)
     if len(clean_display) < 4:
         clean_display = raw
     return key, clean_display[:120], grade, scale
@@ -510,6 +675,46 @@ class MarketIndexService:
                 total_snapshots += res["snapshots"]
             except Exception as exc:
                 logger.debug("Error backfill mercado para %s: %s", st["slug"], exc)
+
+        # Re-estandarizar también cualquier oferta previa que no haya estado en el último caché (respetando identidades IA)
+        with self.db.connect() as conn:
+            ident_exts = {
+                (str(r["store_slug"]), str(r["external_id"]))
+                for r in conn.execute(
+                    "SELECT store_slug, external_id FROM listing_identities WHERE identified_name != ''"
+                ).fetchall()
+            }
+            rows = conn.execute(
+                """
+                SELECT o.id, o.external_id, o.title, o.canonical_key, o.canonical_name, o.grade, o.scale, s.slug AS store_slug
+                FROM market_offers o
+                JOIN stores s ON s.id = o.store_id
+                """
+            ).fetchall()
+            wl_keys = {
+                canonicalize_title(str(r["name"]), grade_hint=str(r["grade"] or ""))[0]: str(r["name"])
+                for r in conn.execute("SELECT name, grade FROM kits").fetchall()
+            }
+            for r in rows:
+                if (str(r["store_slug"]), str(r["external_id"])) in ident_exts:
+                    continue
+                new_ck, new_name, new_grade, new_scale = canonicalize_title(str(r["title"] or ""))
+                if new_ck in wl_keys:
+                    new_name = wl_keys[new_ck]
+                if (
+                    new_ck != r["canonical_key"]
+                    or new_name != r["canonical_name"]
+                    or new_grade != r["grade"]
+                    or new_scale != r["scale"]
+                ):
+                    conn.execute(
+                        "UPDATE market_offers SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ? WHERE id = ?",
+                        (new_ck, new_name[:120], new_grade, new_scale, int(r["id"])),
+                    )
+                    conn.execute(
+                        "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
+                        (new_ck, int(r["id"])),
+                    )
         return {"upserted": total_upserted, "snapshots": total_snapshots}
 
     def list_grouped(
