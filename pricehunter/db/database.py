@@ -349,12 +349,12 @@ class Database:
             # Auto-higiene idempotente en cada arranque:
             # 1) Purgar snapshots huérfanos heredados
             conn.execute("DELETE FROM price_snapshots WHERE listing_id NOT IN (SELECT id FROM listings)")
-            # 2) Desbloquear identidades envenenadas por visión borrosa/inconcluyente (ej. MG Vidar en Gundam Store AR)
+            # 2) Desbloquear identidades envenenadas por visión borrosa/inconcluyente y caché heurístico obsoleto
             conn.execute(
                 "DELETE FROM listing_identities WHERE is_authentic_official = 0 AND condition = 'unknown' AND source LIKE '%:vision'"
             )
             conn.execute(
-                "DELETE FROM ai_cache WHERE is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%')"
+                "DELETE FROM ai_cache WHERE model_used = 'heuristic' OR lower(reason) LIKE '%no existe%' OR (is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%'))"
             )
             # 3) Desactivar bundles múltiples viejos ((x2), 2個セット) que quedaron activos antes del filtro
             conn.execute(

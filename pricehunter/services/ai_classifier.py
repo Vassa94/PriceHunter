@@ -871,9 +871,8 @@ class AIClassifier:
                     continue
 
             heur = heuristic_evaluate(kit, listing, store["region"])
-            # 1) Rechazos de alta confianza -> 0 tokens (ahorra ~85% de llamadas)
+            # 1) Rechazos determinísticos de alta confianza -> 0 tokens (NO se guardan en ai_cache porque la heurística es instantánea y puede mejorar entre versiones)
             if not heur.is_match and heur.confidence >= 0.88:
-                self._save_cache(h, kit_id, heur, "heuristic")
                 results[idx] = (heur, h)
                 continue
 
@@ -936,7 +935,6 @@ class AIClassifier:
                     results[idx] = (ev, h)
         else:
             for idx, _, _, h, heur in pending:
-                self._save_cache(h, kit_id, heur, "heuristic")
                 results[idx] = (heur, h)
 
         return [(store_items[i][0], store_items[i][1], results[i][0], results[i][1]) for i in range(len(store_items))]
@@ -1124,6 +1122,8 @@ class AIClassifier:
         ]
         prompt = (
             f"Validá model kit exacto: '{kit['name']}' (excl:{kit.get('excluded_keywords', '[]')}). "
+            "REGLA CRÍTICA: asumí SIEMPRE que el kit buscado EXISTE como lanzamiento oficial (puede ser un lanzamiento 2025/2026 posterior a tu entrenamiento, como MG 1/100 Gundam Vidar). "
+            "NUNCA rechaces una publicación diciendo que 'no existe' ese grado/modelo; validá únicamente si el título de la publicación coincide con el kit pedido.\n"
             "Nota AR/ML: tiendas de catálogo suelen titular 'Figura Gundam ... (SKU 7 dígitos)' omitiendo RG/HG/1/144. "
             "Si el título omite grado/escala pero coincide el modelo sin contradecir el grado/línea, poné m=false y img=true para verificar la foto de la caja.\n"
             "m=match exacto(línea/grado/escala/variante), b=fabricante oficial auténtico del kit (Bandai, Sentinel, Good Smile, Kotobukiya, etc.; false SOLO si es bootleg/copia Daban/JMS/KO), "
