@@ -346,6 +346,40 @@ class Database:
                     (key, json.dumps(default_val, ensure_ascii=False), now),
                 )
 
+            # Auto-higiene idempotente en cada arranque:
+            # 1) Purgar snapshots huérfanos heredados
+            conn.execute("DELETE FROM price_snapshots WHERE listing_id NOT IN (SELECT id FROM listings)")
+            # 2) Desbloquear identidades envenenadas por visión borrosa/inconcluyente (ej. MG Vidar en Gundam Store AR)
+            conn.execute(
+                "DELETE FROM listing_identities WHERE is_authentic_official = 0 AND condition = 'unknown' AND source LIKE '%:vision'"
+            )
+            conn.execute(
+                "DELETE FROM ai_cache WHERE is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%')"
+            )
+            # 3) Desactivar bundles múltiples viejos ((x2), 2個セット) que quedaron activos antes del filtro
+            conn.execute(
+                """
+                UPDATE listings
+                SET is_valid_match = 0, ai_reason = 'Pack múltiple / lote — no es unidad individual'
+                WHERE is_valid_match = 1 AND (lower(title) LIKE '%(x2)%' OR title LIKE '%2個セット%')
+                """
+            )
+            # 4) Corregir Kinderland AR si seguía con adapter 'tiendanube' (el sitio real corre sobre Shopify)
+            kinder = conn.execute("SELECT id, adapter, config_json FROM stores WHERE slug = 'kinderland_ar'").fetchone()
+            if kinder and kinder["adapter"] == "tiendanube":
+                try:
+                    k_cfg = json.loads(kinder["config_json"] or "{}")
+                except Exception:
+                    k_cfg = {}
+                # Quitar catalog_url vieja de búsqueda HTML para que Shopify use su API/barrido nativo
+                if "search?q=" in str(k_cfg.get("catalog_url") or ""):
+                    k_cfg["catalog_url"] = ""
+                conn.execute(
+                    "UPDATE stores SET adapter = 'shopify', search_url_template = 'https://www.kinderland.com.ar/search?q={query}', config_json = ?, last_error = '' WHERE id = ?",
+                    (json.dumps(k_cfg, ensure_ascii=False), int(kinder["id"])),
+                )
+                conn.execute("DELETE FROM app_settings WHERE key = ?", (f"store_catalog_cache_{int(kinder['id'])}",))
+
     def get_setting(self, key: str) -> dict[str, Any]:
         with self.connect() as conn:
             row = conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()

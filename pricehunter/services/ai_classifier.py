@@ -191,6 +191,34 @@ def _normalize_tokens(text: str) -> str:
     return re.sub(r"[\s\-_/・.:()（）\[\]【】]+", " ", pre.lower()).strip()
 
 
+_PHONETIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "shi-ve": ("shi-ve", "shi-ve.a", "shiva", "シヴァ"),
+    "shi-ve.a": ("shi-ve", "shi-ve.a", "shiva", "シヴァ"),
+    "rud-ro": ("rud-ro", "rud-ro.a", "rudra", "ludra", "ルドラ"),
+    "rud-ro.a": ("rud-ro", "rud-ro.a", "rudra", "ludra", "ルドラ"),
+    "cal-re": ("cal-re", "cal-re.a", "calrea", "karura", "カルラ"),
+    "cal-re.a": ("cal-re", "cal-re.a", "calrea", "karura", "カルラ"),
+    "darilbalde": ("darilbalde", "daryl balde", "darylbalde", "ダリルバルデ"),
+    "beguir-pente": ("beguir-pente", "beguir pente", "ベギルペンデ"),
+    "beguir-beu": ("beguir-beu", "beguir beu", "ベギルベウ"),
+}
+
+
+def _expand_term_aliases(term: str, jp_tokens: list[str]) -> tuple[str, ...]:
+    t = term.strip().lower()
+    extras = list(_PHONETIC_ALIASES.get(t, (t,)))
+    for sub_k, sub_vals in _PHONETIC_ALIASES.items():
+        if sub_k in t and sub_k != t:
+            extras.extend(sub_vals)
+    if jp_tokens:
+        extras.extend(jp_tokens)
+    seen: list[str] = []
+    for e in extras:
+        if e and e not in seen:
+            seen.append(e)
+    return tuple(seen)
+
+
 def _extract_kit_terms(kit: dict[str, Any]) -> list[tuple[str, ...]]:
     required = (
         json.loads(kit.get("required_keywords") or "[]")
@@ -214,7 +242,7 @@ def _extract_kit_terms(kit: dict[str, Any]) -> list[tuple[str, ...]]:
             if r_low in GENERIC_GRADE_SYNONYMS:
                 groups.append(GENERIC_GRADE_SYNONYMS[r_low])
             else:
-                groups.append((r_low, *jp_tokens) if jp_tokens else (r_low,))
+                groups.append(_expand_term_aliases(r_low, jp_tokens))
         return groups
 
     stop = {"1", "144", "100", "60", "ver", "version", "estándar", "estandar", "gundam", "bandai", "kit", "model"}
@@ -223,7 +251,7 @@ def _extract_kit_terms(kit: dict[str, Any]) -> list[tuple[str, ...]]:
         if tok in GENERIC_GRADE_SYNONYMS:
             groups.append(GENERIC_GRADE_SYNONYMS[tok])
         else:
-            groups.append((tok, *jp_tokens) if jp_tokens else (tok,))
+            groups.append(_expand_term_aliases(tok, jp_tokens))
     return groups
 
 
@@ -812,6 +840,21 @@ class AIClassifier:
 
         for idx, (store, listing) in enumerate(store_items):
             h = compute_listing_hash(kit_id, store["slug"], listing)
+
+            # -1) Bloquear packs múltiples/bundles (ej. "(x2)", "2個セット") SIEMPRE antes de leer ai_cache viejo
+            mp_match = detect_multipack(listing.title)
+            if mp_match and not detect_multipack(str(kit.get("name") or "")):
+                mp_ev = ListingEvaluation(
+                    is_match=False,
+                    is_authentic_bandai=True,
+                    condition=listing.condition_hint,
+                    seller_type=listing.seller_type,
+                    confidence=0.95,
+                    reason=f"Pack múltiple / lote ({mp_match}) — no es unidad individual",
+                )
+                results[idx] = (mp_ev, h)
+                continue
+
             cached = self._get_cached(h) if kit_id > 0 else None
             if cached is not None:
                 results[idx] = (cached, h)
@@ -858,6 +901,14 @@ class AIClassifier:
                                 kit, listing, ev, self._get_ai_config()
                             )
                             if v_ev is not None:
+                                # En tiendas oficiales/especializadas sin marcadores de bootleg en el título,
+                                # una foto chica/borrosa nunca debe degradar autenticidad a bootleg definitivo.
+                                is_trusted_shop = (
+                                    store.get("trust_level") == "specialized"
+                                    or listing.seller_type == "official_shop"
+                                )
+                                if is_trusted_shop and not v_ev.is_authentic_bandai and heur.is_authentic_bandai:
+                                    v_ev = v_ev.model_copy(update={"is_authentic_bandai": True})
                                 ev = v_ev
                                 tag = f"{v_model}:vision"
                                 if v_name:
@@ -1002,7 +1053,7 @@ class AIClassifier:
             "Leé el logo de grado/línea en la caja (RG, HG, MG, PG, SD, EG, PLAIOBOT, MODEROID, HMM, Frame Arms, Gundam Universe, Robot Spirits), "
             "el nombre del modelo, la variante y el logo del fabricante oficial (Bandai, Sentinel, Good Smile, Kotobukiya, etc.).\n"
             "Si es una figura armada (Gundam Universe / Robot Spirits / Riobot / Figma / Revoltech) o un grado/línea/variante diferente, m=false. "
-            "b=true si es producto oficial del fabricante real del kit (false solo si es bootleg/copia).\n"
+            "b=true si es producto oficial del fabricante real del kit O si la foto no muestra la caja/está borrosa (false SOLO si ves prueba clara de bootleg/copia como logo Daban/JMS/KO).\n"
             "IMPORTANTE: Completá siempre k con el nombre oficial completo del model kit que ves en la caja (ej. 'RG 1/144 Tallgeese EW') aunque m=false, y g con su grado/línea."
         )
         payload = [
@@ -1014,6 +1065,25 @@ class AIClassifier:
             return None, "", "", ""
         try:
             parsed = BoxVisionVerdict.model_validate_json(text)
+            reason_low = (parsed.r or "").lower()
+            inconclusive_vision = (not parsed.m) and any(
+                w in reason_low
+                for w in (
+                    "borros",
+                    "blurr",
+                    "sin caja visible",
+                    "no visible",
+                    "no se ve",
+                    "no se distingue",
+                    "ilegible",
+                    "baja calidad",
+                    "pixelad",
+                )
+            )
+            if inconclusive_vision:
+                # Foto inconcluyente: NO sobreescribir el veredicto ni envenenar listing_identities como bootleg
+                logger.debug("Visión inconcluyente para '%s': %s", listing.title, parsed.r)
+                return None, "", "", ""
             valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
             cond = parsed.c if parsed.c in valid_c else base_ev.condition
             if cond == "unknown" and parsed.m:

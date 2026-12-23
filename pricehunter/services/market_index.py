@@ -80,6 +80,9 @@ _FILLER_TOKENS = {
     "de", "la", "el", "en", "con", "para", "del", "the", "of", "and", "set",
     "sentinel", "good", "smile", "kotobukiya", "tamiya", "hasegawa", "aoshima",
     "plaiobot", "moderoid", "hmm", "no", "num", "n",
+    # Romanización japonesa de subtítulos de series (Solaris JP) y relleno ES
+    "kidou", "senshi", "shin", "shinseiki", "senki", "suisei", "majo",
+    "tekketsu", "orphans", "naka", "pocket", "sensou", "accion",
 }
 
 # Códigos de catálogo puros (ej. oz-13ms, xxxg-01h, xvx-016, asw-g-08, msn-04) que pueden omitirse si el nombre está presente.
@@ -147,6 +150,9 @@ _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|\s)(?:#|no\.?\s*)\d{1,3}\b\s*[-–:|]?", re.I), " "),
     (re.compile(r"(?<!p-)\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
     (re.compile(r"\b(?:mobile\s+suit\s+gundam|mobile\s+suit)\b", re.I), " "),
+    (re.compile(r"\b(?:shin\s+)?kidou\s+(?:senshi|senki|shinseiki)\s+gundam\b", re.I), " "),
+    (re.compile(r"\b(?:suisei\s+no\s+majo|tekketsu\s+no\s+orphans|pocket\s+no\s+naka\s+no\s+sensou)\b", re.I), " "),
+    (re.compile(r"\b(?:figura\s+de\s+acci[oó]n|de\s+acci[oó]n)\b", re.I), " "),
     (re.compile(r"\b(?:the\s+)?witch\s+from\s+mercury\b", re.I), " "),
     (re.compile(r"\biron[\s\-]+blooded\s+orphans\b", re.I), " "),
     (re.compile(r"\b(?:gundam\s+)?seed\s+freedom\b", re.I), " "),

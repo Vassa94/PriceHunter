@@ -1085,6 +1085,101 @@ def test_market_index_resolves_mg_144_hguc_typo_and_standardizes_names():
     assert ck6 == ck1
 
 
+def test_audit_fixes_phonetic_shiva_blurry_vision_multipack_cache_and_solaris_dedup(tmp_path):
+    """Cubre los 5 hallazgos de la auditoria de BD: Shiva/Daryl, vision borrosa, (x2) vs cache, Solaris Kidou Senshi y Kinderland Shopify."""
+    from pricehunter.db.database import Database
+    from pricehunter.db.seed import seed_initial_data
+    from pricehunter.services.ai_classifier import AIClassifier, ListingEvaluation, compute_listing_hash, heuristic_evaluate
+    from pricehunter.services.market_index import canonicalize_title
+
+    # 1. Alias fonéticos JP->EN: Mandarake "Black Knight Code Shiva 245" matchea Shi-ve.A, y "Daryl Balde" matchea Darilbalde
+    shiva_listing = RawListing(
+        external_id="1358000981",
+        title="BANDAI SPIRITS HG 1/144 Mobile Suit Gundam SEED FREEDOM Black Knight Code Shiva 245",
+        url="https://order.mandarake.co.jp/item/1358000981",
+        price_original=1800,
+        currency="JPY",
+        in_stock=True,
+    )
+    shive_kit = {
+        "name": "HG 1/144 Black Knight Squad Shi-ve.A",
+        "grade": "HG",
+        "scale": "1/144",
+        "required_keywords": ["black knight", "shi-ve"],
+        "excluded_keywords": ["rud-ro.a", "mg"],
+    }
+    hits = MercadoLibreARConnector.match_catalog_for_kit([shiva_listing], shive_kit, query_ar="Black Knight Squad Shi-ve.A")
+    assert len(hits) == 1 and hits[0].external_id == "1358000981"
+    ev_shiva = heuristic_evaluate(shive_kit, shiva_listing, "JP")
+    assert ev_shiva.is_match is True
+
+    daryl_listing = RawListing(
+        external_id="m_daryl",
+        title="[Used] Plastic model 1/144 HG Daryl Balde Mobile Suit Gundam",
+        url="https://jp.mercari.com/item/m_daryl",
+        price_original=1707,
+        currency="JPY",
+        in_stock=True,
+    )
+    daril_kit = {"name": "HG 1/144 Darilbalde", "grade": "HG", "scale": "1/144", "required_keywords": ["darilbalde"]}
+    assert len(MercadoLibreARConnector.match_catalog_for_kit([daryl_listing], daril_kit, query_ar="Darilbalde")) == 1
+
+    # 2. Bundle (x2) rechazado INCLUSO si existía una entrada vieja en ai_cache con is_match=1
+    db = Database(tmp_path / "audit_fixes.db")
+    seed_initial_data(db)
+    clf = AIClassifier(db)
+    aerial_kit = {"id": 8, "name": "HG 1/144 Gundam Aerial", "grade": "HG", "scale": "1/144"}
+    bundle = RawListing(
+        external_id="B0AERIALX2",
+        title="Bandai Spirits HG Gundam Aerial 1/144 Scale Plastic Model (x2)",
+        url="https://amazon.co.jp/dp/B0AERIALX2",
+        price_original=2562,
+        currency="JPY",
+    )
+    h = compute_listing_hash(8, "amazon_jp", bundle)
+    clf._save_cache(
+        h,
+        8,
+        ListingEvaluation(
+            is_match=True,
+            is_authentic_bandai=True,
+            condition="new_unbuilt",
+            seller_type="retail_store",
+            confidence=0.95,
+            reason="old cached match",
+        ),
+        "old_model",
+    )
+    out = clf.evaluate_kit_cross_store(aerial_kit, [({"slug": "amazon_jp", "region": "JP"}, bundle)])
+    assert out[0][2].is_match is False
+    assert "Pack múltiple" in out[0][2].reason
+
+    # 3. Solaris JP 'Kidou Senshi Gundam ... Sazabi Ver.Ka' fusiona en el mismo canonical_key que el resto
+    ck_sol, name_sol, _, _ = canonicalize_title("Kidou Senshi Gundam: Char's Counterattack - MSN-04 Sazabi Ver.Ka - MG - 1/100")
+    ck_ar, _, _, _ = canonicalize_title("Bandai MG 1/100 Sazabi Ver.Ka")
+    assert ck_sol == ck_ar == "mg|sazabi|verka"
+    assert "Kidou" not in name_sol
+
+    # 4. Auto-higiene al arrancar: limpia identidad borrosa envenenada, bundle (x2) activo y migra Kinderland a shopify
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO listing_identities (
+                listing_key, store_slug, external_id, raw_title, identified_name, identified_grade,
+                is_authentic_official, condition, seller_type, source, updated_at
+            ) VALUES ('k_vidar', 'gundamstore_ar', 'ext_v', '1/100 MG Gundam Vidar', 'MG 1/100 Gundam Vidar',
+                      'MG', 0, 'unknown', 'retail_store', 'gemini-3.5-flash-lite:vision', '2026-12-23T00:00:00+00:00')
+            """
+        )
+        conn.execute("UPDATE stores SET adapter = 'tiendanube' WHERE slug = 'kinderland_ar'")
+
+    db.init_schema()
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM listing_identities WHERE listing_key = 'k_vidar'").fetchone()[0] == 0
+        assert conn.execute("SELECT adapter FROM stores WHERE slug = 'kinderland_ar'").fetchone()["adapter"] == "shopify"
+
+
+
 
 
 

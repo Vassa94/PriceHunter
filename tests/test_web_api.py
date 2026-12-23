@@ -134,7 +134,7 @@ def test_notification_payload_formatters():
 
 def test_channel_alert_type_filtering_and_edit_preserves_secret(tmp_path: Path):
     import json
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.services.notifiers import NotificationDispatcher
 
     with _make_client(tmp_path) as client:
@@ -200,7 +200,7 @@ def test_channel_alert_type_filtering_and_edit_preserves_secret(tmp_path: Path):
 
 
 def test_all_time_low_triggers_when_new_scan_beats_prior_snapshot(tmp_path: Path):
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.db.seed import seed_initial_data
     from pricehunter.services.alert_engine import AlertEngine
 
@@ -256,7 +256,7 @@ def test_all_time_low_triggers_when_new_scan_beats_prior_snapshot(tmp_path: Path
 
 
 def test_argentina_first_local_all_time_low_and_local_arbitrage(tmp_path: Path):
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.db.seed import seed_initial_data
     from pricehunter.services.alert_engine import AlertEngine
 
@@ -339,7 +339,7 @@ def test_argentina_first_local_all_time_low_and_local_arbitrage(tmp_path: Path):
 
 
 def test_audit_patches_backup_paused_filters_and_deactivate_empty(tmp_path: Path):
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.services.scanner import ScanService
 
     with _make_client(tmp_path) as client:
@@ -511,7 +511,7 @@ async def test_store_full_catalog_mode_pagination_cache_and_local_matching(tmp_p
     import respx
     import httpx
     from pricehunter.connectors.ar_stores import MercadoLibreARConnector, TiendanubeConnector
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.db.seed import seed_initial_data
     from pricehunter.services.scanner import ScanService
 
@@ -650,7 +650,7 @@ async def test_global_sweep_default_bilingual_matching_cooldown_and_punctual_dis
     import httpx
     import respx
     from pricehunter.connectors.ar_stores import MercadoLibreARConnector
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.db.models import RawListing
     from pricehunter.db.seed import seed_initial_data
     from pricehunter.services.scanner import ScanService
@@ -778,7 +778,7 @@ async def test_global_sweep_default_bilingual_matching_cooldown_and_punctual_dis
     scanner._save_store_catalog_cache(
         int(amazon_store["id"]),
         {
-            "fetched_at": "2026-12-22T20:00:00+00:00",
+            "fetched_at": utcnow_iso(),
             "mode": "global_sweep",
             "catalog_url": "",
             "queries": ["BANDAI SPIRITS RG 1/144", "BANDAI SPIRITS HG 1/144"],
@@ -946,7 +946,7 @@ async def test_woocommerce_path_pagination_and_dynamic_next_link():
 
 
 def test_market_index_canonical_dedup_relink_and_delta_history(tmp_path: Path):
-    from pricehunter.db.database import Database
+    from pricehunter.db.database import Database, utcnow_iso
     from pricehunter.db.models import RawListing
     from pricehunter.db.seed import seed_initial_data
     from pricehunter.services.market_index import MarketIndexService, canonicalize_title

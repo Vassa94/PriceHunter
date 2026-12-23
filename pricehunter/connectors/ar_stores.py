@@ -485,6 +485,26 @@ class MercadoLibreARConnector(BaseConnector):
         # Variantes fuertes que si están en el kit objetivo DEBEN coincidir (evita mezclar Ver. 2.0 con 1.0/EG, Rebuild con estándar, 04FF con Sazabi normal)
         strict_variants = [v for v in ("2.0", "ver.ka", "ver ka", "rebuild", "04ff", "fukuoka", "narrative") if v in kit_low_norm]
 
+        # Equivalencias fonéticas frecuentes en traducciones automáticas JP->EN (Mandarake / Mercari / Suruga-ya)
+        phonetic_groups: dict[str, tuple[str, ...]] = {
+            "shi-ve": ("shi-ve", "shive", "shiva"),
+            "shi-ve.a": ("shi-ve.a", "shi-ve", "shive", "shiva"),
+            "rud-ro": ("rud-ro", "rudro", "rudra", "ludra"),
+            "rud-ro.a": ("rud-ro.a", "rud-ro", "rudro", "rudra", "ludra"),
+            "cal-re": ("cal-re", "calre", "calrea", "karura"),
+            "cal-re.a": ("cal-re.a", "cal-re", "calre", "calrea", "karura"),
+            "darilbalde": ("darilbalde", "daryl balde", "darylbalde"),
+            "squad": ("squad", "squadron", "code"),
+        }
+
+        def _tok_matches(tok: str, t_norm: str, t_compact: str) -> bool:
+            cands = phonetic_groups.get(tok, (tok,))
+            for c in cands:
+                c_comp = re.sub(r"[.\-/ ]", "", c)
+                if (c in t_norm) or (c_comp and c_comp in t_compact):
+                    return True
+            return False
+
         scored: list[tuple[int, float, RawListing]] = []
         for item in catalog:
             if not item.in_stock:
@@ -547,7 +567,7 @@ class MercadoLibreARConnector(BaseConnector):
                 matched = True
                 score += 15
             elif subject_tokens and all(
-                (tok in title_norm) or (re.sub(r"[.\-/]", "", tok) in title_compact)
+                _tok_matches(tok, title_norm, title_compact)
                 for tok in subject_tokens
             ):
                 matched = True
@@ -558,7 +578,7 @@ class MercadoLibreARConnector(BaseConnector):
             elif code_tokens and any(ct in title_norm for ct in code_tokens):
                 matched = True
                 score += 8
-            elif distinctive_req and all(rk in title_norm for rk in distinctive_req):
+            elif distinctive_req and all(_tok_matches(rk, title_norm, title_compact) for rk in distinctive_req):
                 matched = True
                 score += 7
 
