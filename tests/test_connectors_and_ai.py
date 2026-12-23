@@ -1034,4 +1034,22 @@ def test_multipack_bundle_detection_filters_x2_but_allows_model_codes():
     assert "Pack múltiple" in ev.reason
 
 
+def test_preserve_base_query_params_keeps_wix_filters_on_rel_next():
+    """Si <link rel='next'> de Wix omite sort/filtros de stock, fetch_catalog los preserva."""
+    from pricehunter.connectors.base import BaseConnector
+
+    base_cat = (
+        "https://www.gundamstoreargentina.com/disponibles"
+        "?sort=price_ascending&Estado+de+Stock=Disponibles&page=9&scrollToProduct=foo"
+    )
+    rel_next = "https://www.gundamstoreargentina.com/disponibles?page=2"
+    merged = BaseConnector._preserve_base_query_params(base_cat, rel_next)
+    assert "page=2" in merged
+    assert "sort=price_ascending" in merged
+    assert "Estado+de+Stock=Disponibles" in merged or "Estado%20de%20Stock=Disponibles" in merged
+    assert "scrollToProduct" not in merged
+    assert "page=9" not in merged
+
+
+
 

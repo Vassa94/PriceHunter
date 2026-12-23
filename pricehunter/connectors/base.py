@@ -376,7 +376,7 @@ class BaseConnector(ABC):
         pairs = [
             (k, v)
             for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-            if k.lower() not in ("mpage", page_param.lower(), "results_only")
+            if k.lower() not in ("mpage", page_param.lower(), "results_only", "scrolltoproduct")
         ]
         if page > 1:
             pairs.append((page_param, str(page)))
@@ -384,6 +384,31 @@ class BaseConnector(ABC):
                 for ek, ev in extra_params.items():
                     pairs.append((ek, ev))
         return urlunparse(parsed._replace(query=urlencode(pairs)))
+
+    @staticmethod
+    def _preserve_base_query_params(base_cat: str, detected_url: str) -> str:
+        """Preserva filtros/ordenamiento del catalog_url original cuando <link rel='next'> los omite (ej. Wix Stores)."""
+        base_parsed = urlparse(base_cat.strip())
+        det_parsed = urlparse(detected_url.strip())
+        base_pairs = [
+            (k, v)
+            for k, v in parse_qsl(base_parsed.query, keep_blank_values=True)
+            if k.lower() not in ("page", "mpage", "paged", "p", "results_only", "scrolltoproduct")
+        ]
+        if not base_pairs:
+            return detected_url
+        det_pairs = parse_qsl(det_parsed.query, keep_blank_values=True)
+        det_keys = {k.lower() for k, _ in det_pairs}
+        merged = list(det_pairs)
+        changed = False
+        for k, v in base_pairs:
+            if k.lower() not in det_keys:
+                merged.append((k, v))
+                det_keys.add(k.lower())
+                changed = True
+        if not changed:
+            return detected_url
+        return urlunparse(det_parsed._replace(query=urlencode(merged)))
 
     async def fetch_catalog(
         self,
@@ -435,7 +460,7 @@ class BaseConnector(ABC):
 
             detected_next, has_widget = self.extract_next_page_url(html, next_url, page + 1)
             if detected_next:
-                next_url = detected_next
+                next_url = self._preserve_base_query_params(base_cat, detected_next)
             elif has_widget:
                 # La página tiene paginación visible y no hay link "Siguiente" -> última página alcanzada
                 break
