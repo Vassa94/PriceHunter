@@ -218,8 +218,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             jp = [x for x in k_items if x["store_region"] == "JP"]
             ar = [x for x in k_items if x["store_region"] == "AR"]
             best_jp = jp[0] if jp else None
-            best_ar = min(ar, key=lambda x: x["price_ars_base"]) if ar else None
-            ar_median = round(statistics.median([x["price_ars_base"] for x in ar]), 2) if ar else None
+            best_ar = min(ar, key=lambda x: x["price_ars_landed"]) if ar else None
+            ar_median = round(statistics.median([x["price_ars_landed"] for x in ar]), 2) if ar else None
 
             jp_vs_msrp_pct = None
             msrp_jpy = int(k.get("msrp_jpy") or 0)
@@ -238,18 +238,18 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
             savings_vs_ar = None
             savings_ars = None
             if best_jp and best_ar:
-                if best_ar["price_ars_base"] <= best_jp["price_ars_landed"] * local_margin_mult:
+                ar_eff = float(best_ar["price_ars_landed"] or best_ar["price_ars_base"])
+                if ar_eff <= best_jp["price_ars_landed"] * local_margin_mult:
                     verdict = "local_conviene"
                     verdict_label = "Conviene Local AR"
-                    savings_vs_ar = round((1 - best_ar["price_ars_base"] / best_jp["price_ars_landed"]) * 100, 1)
-                    savings_ars = round(best_jp["price_ars_landed"] - best_ar["price_ars_base"], 2)
+                    savings_vs_ar = round((1 - ar_eff / best_jp["price_ars_landed"]) * 100, 1)
+                    savings_ars = round(best_jp["price_ars_landed"] - ar_eff, 2)
                 else:
                     verdict = "importar_jp"
                     verdict_label = "Conviene Importar JP"
-                    ref_ar = best_ar["price_ars_base"]
-                    if ref_ar and ref_ar > 0:
-                        savings_vs_ar = round((1 - best_jp["price_ars_landed"] / ref_ar) * 100, 1)
-                        savings_ars = round(ref_ar - best_jp["price_ars_landed"], 2)
+                    if ar_eff and ar_eff > 0:
+                        savings_vs_ar = round((1 - best_jp["price_ars_landed"] / ar_eff) * 100, 1)
+                        savings_ars = round(ar_eff - best_jp["price_ars_landed"], 2)
             elif best_jp:
                 verdict = "solo_jp"
                 verdict_label = "Solo en JP"

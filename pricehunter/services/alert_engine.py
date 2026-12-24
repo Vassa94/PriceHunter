@@ -149,14 +149,20 @@ class AlertEngine:
         local_margin = float(rules.get("local_beats_import_margin_pct") or 10.0)
         if ar_items and best_jp_landed > 0:
             threshold = best_jp_landed * (1.0 + local_margin / 100.0)
-            local_candidates = [item for item in ar_items if item["price_ars_base"] <= threshold]
+            local_candidates = [item for item in ar_items if item["price_ars_landed"] <= threshold]
             if local_candidates:
-                local_candidates.sort(key=lambda x: x["price_ars_base"])
-                best_local_price = local_candidates[0]["price_ars_base"]
-                for item in [x for x in local_candidates if x["price_ars_base"] <= best_local_price * 1.005]:
-                    savings_pct = round((1.0 - item["price_ars_base"] / best_jp_landed) * 100.0, 1)
+                local_candidates.sort(key=lambda x: x["price_ars_landed"])
+                best_local_price = local_candidates[0]["price_ars_landed"]
+                for item in [x for x in local_candidates if x["price_ars_landed"] <= best_local_price * 1.005]:
+                    ar_eff = item["price_ars_landed"]
+                    savings_pct = round((1.0 - ar_eff / best_jp_landed) * 100.0, 1)
+                    ship_note = (
+                        f" (incl. envío local {_fmt_ars(ar_eff - item['price_ars_base'])})"
+                        if ar_eff > item["price_ars_base"] + 1
+                        else ""
+                    )
                     summary = (
-                        f"¡Conviene local! {item['store_name']} lo tiene a {_fmt_ars(item['price_ars_base'])} "
+                        f"¡Conviene local! {item['store_name']} lo tiene a {_fmt_ars(ar_eff)}{ship_note} "
                         f"frente al mejor importado puesto en AR ({_fmt_ars(best_jp_landed)}). "
                         f"Sin espera de aduana ni riesgo de envío internacional."
                     )
@@ -164,8 +170,8 @@ class AlertEngine:
                         kit=kit_d,
                         item=item,
                         alert_type="local_beats_import",
-                        severity="hot" if item["price_ars_base"] <= best_jp_landed else "deal",
-                        title=f"🇦🇷 Conviene Local: {kit_d['name']} ({_fmt_ars(item['price_ars_base'])})",
+                        severity="hot" if ar_eff <= best_jp_landed else "deal",
+                        title=f"🇦🇷 Conviene Local: {kit_d['name']} ({_fmt_ars(ar_eff)})",
                         summary=summary,
                         reference_ars=best_jp_landed,
                         savings_pct=savings_pct,

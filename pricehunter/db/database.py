@@ -17,16 +17,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "landed_cost": {
         "fx_mode": "mep",  # mep | card | official
-        "payment_spread_pct": 12.0,  # Recargo tarjeta/proxy/spread sobre cotización base (ej. MEP $1673 -> ~$1874)
+        "payment_spread_pct": 5.0,  # Recargo real pago USD/proxy (ej. Brubank MEP + top-up JPFans ~4-5%)
         "proxy_name": "JPFans",
         "proxy_fee_jpy": 300,
         "jp_domestic_shipping_jpy": 500,
         "shipping_mode": "consolidated",  # consolidated | individual
         "intl_shipping_usd_consolidated": {
-            "small": 23.0,
-            "medium": 30.0,
-            "large": 42.0,
-            "xl": 60.0,
+            "small": 18.0,
+            "medium": 25.0,
+            "large": 36.0,
+            "xl": 52.0,
         },
         "intl_shipping_usd_individual": {
             "small": 38.0,
@@ -38,6 +38,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "customs_tax_pct": 50.0,
         "customs_exempt_usd": 50.0,
         "customs_handling_ars": 9500.0,
+        "consolidated_kits_per_parcel": 2,
+        "annual_quota_exhausted": False,
+        "mandarake_small_order_fee_jpy": 500.0,
+        "use_official_fx_for_customs": True,
+        "safety_buffer_pct": 5.0,
+        "round_up_ars_step": 1000,
+        "ar_local_shipping_ars": 0.0,
         "manual_fx_override": False,
         "manual_jpy_per_usd": 152.0,
         "manual_ars_per_usd": 1875.0,

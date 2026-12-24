@@ -335,10 +335,12 @@ function renderRadarRows() {
         : `<span class="kit-meta">Sin stock JP</span>`;
 
       const arStoreShort = c.best_ar ? shortStoreName(c.best_ar.store_name) : "";
-      const medDiff = c.ar_median && c.best_ar && Math.abs(c.ar_median - c.best_ar.price_ars_base) > 500;
+      const arEff = c.best_ar ? (c.best_ar.price_ars_landed || c.best_ar.price_ars_base) : 0;
+      const arShipExtra = c.best_ar ? Math.max(0, arEff - c.best_ar.price_ars_base) : 0;
+      const medDiff = c.ar_median && c.best_ar && Math.abs(c.ar_median - arEff) > 500;
       const arHtml = c.best_ar
-        ? `<div class="price-primary">${fmtARSCompact(c.best_ar.price_ars_base)}</div>
-           <div class="price-sub"><span class="store-nowrap" title="${escapeHtml(c.best_ar.store_name)}">${escapeHtml(arStoreShort)}</span>${medDiff ? ` · Med. ${fmtARSCompact(c.ar_median)}` : ""}</div>`
+        ? `<div class="price-primary" title="${arShipExtra > 0 ? `Base ${fmtARSCompact(c.best_ar.price_ars_base)} + envío local ${fmtARSCompact(arShipExtra)}` : ""}">${fmtARSCompact(arEff)}</div>
+           <div class="price-sub"><span class="store-nowrap" title="${escapeHtml(c.best_ar.store_name)}">${escapeHtml(arStoreShort)}</span>${arShipExtra > 0 ? ` · +envío ${fmtARSCompact(arShipExtra)}` : ""}${medDiff ? ` · Med. ${fmtARSCompact(c.ar_median)}` : ""}</div>`
         : `<span class="kit-meta">Sin stock AR</span>`;
 
       let badgeCls = "badge-muted";
@@ -399,11 +401,13 @@ function renderRadarRows() {
              </div>`
           : `<div class="price-box"><div class="price-box-label">Japón Landed</div><div class="kit-meta" style="margin-top:8px;">Sin stock JP</div></div>`;
 
+        const arMobEff = c.best_ar ? (c.best_ar.price_ars_landed || c.best_ar.price_ars_base) : 0;
+        const arMobShip = c.best_ar ? Math.max(0, arMobEff - c.best_ar.price_ars_base) : 0;
         const arBox = c.best_ar
           ? `<div class="price-box ${c.verdict === "local_conviene" ? "winner" : ""}">
                <div class="price-box-label">Local AR</div>
-               <div class="price-primary">${fmtARSCompact(c.best_ar.price_ars_base)}</div>
-               <div class="price-sub">${c.ar_median ? `Med. ${fmtARSCompact(c.ar_median)}` : "Mejor precio local"}</div>
+               <div class="price-primary">${fmtARSCompact(arMobEff)}</div>
+               <div class="price-sub">${arMobShip > 0 ? `Base ${fmtARSCompact(c.best_ar.price_ars_base)} + envío` : (c.ar_median ? `Med. ${fmtARSCompact(c.ar_median)}` : "Mejor precio local")}</div>
                <div class="store-line">${escapeHtml(shortStoreName(c.best_ar.store_name))}</div>
              </div>`
           : `<div class="price-box"><div class="price-box-label">Local AR</div><div class="kit-meta" style="margin-top:8px;">Sin stock AR</div></div>`;
@@ -1740,12 +1744,15 @@ async function runSimulation(e) {
 
   const total = Math.max(1, r.price_ars_landed || 1);
   const basePart = Math.max(0, r.price_ars_base || 0);
-  const shipPart = Math.max(0, (r.proxy_fee_ars || 0) + (r.jp_domestic_ars || 0) + (r.intl_shipping_ars || 0));
-  const taxPart = Math.max(0, (r.customs_tax_ars || 0) + (r.customs_handling_ars || 0));
+  const shipPart = Math.max(0, (r.proxy_fee_ars || 0) + (r.jp_domestic_ars || 0) + (r.handling_jp_ars || 0) + (r.intl_shipping_ars || 0));
+  const taxPart = Math.max(0, (r.customs_tax_ars || 0) + (r.customs_handling_ars || 0) + (r.safety_buffer_ars || 0));
   const pctBase = ((basePart / total) * 100).toFixed(1);
   const pctShip = ((shipPart / total) * 100).toFixed(1);
   const pctTax = Math.max(0, 100 - Number(pctBase) - Number(pctShip)).toFixed(1);
-  const modeLabel = r.shipping_mode === "individual" ? "Individual" : "Consolidado";
+  const modeLabel =
+    r.shipping_mode === "individual"
+      ? "Individual"
+      : `Consolidado (${r.kits_per_parcel || 1} ${(r.kits_per_parcel || 1) === 1 ? "caja" : "cajas"}/paq.)`;
 
   let bannerHtml = "";
   if (localAr && localAr > 0) {
@@ -1772,6 +1779,20 @@ async function runSimulation(e) {
   const fxLbl = { mep: "Dólar MEP", card: "Dólar Tarjeta", official: "Dólar Oficial" }[lc.fx_mode || "mep"] || "MEP";
   const regLbl = { puerta_a_puerta: "Puerta a Puerta", courier_privado: "Courier Privado", custom: "Régimen personalizado" }[lc.customs_regime || "puerta_a_puerta"] || "";
   const spreadTxt = lc.payment_spread_pct ? ` +${lc.payment_spread_pct}%` : "";
+  const exemptNote = r.annual_quota_exhausted
+    ? "cupo anual agotado · sin franquicia"
+    : r.effective_exempt_usd > 0
+      ? `franquicia US$${r.effective_exempt_usd}`
+      : "sin franquicia";
+  const customsFxNote = r.customs_ars_per_usd ? ` · TC aduana $${Math.round(r.customs_ars_per_usd).toLocaleString("es-AR")}` : "";
+  const handlingJpRow =
+    r.handling_jp_ars > 0
+      ? `<div class="sim-row"><span>Handling tienda JP (Mandarake &lt;¥5.000)</span><span>${fmtARS(r.handling_jp_ars)}</span></div>`
+      : "";
+  const bufferRow =
+    r.safety_buffer_ars > 0
+      ? `<div class="sim-row"><span>Colchón conservador + redondeo arriba</span><span>${fmtARS(r.safety_buffer_ars)}</span></div>`
+      : "";
 
   document.getElementById("sim-result").innerHTML = `
     ${bannerHtml}
@@ -1784,17 +1805,19 @@ async function runSimulation(e) {
       <div class="cost-legend">
         <span><i class="dot" style="background:var(--accent);"></i>Base ${pctBase}%</span>
         <span><i class="dot" style="background:var(--accent-2);"></i>Envío/Proxy ${pctShip}%</span>
-        <span><i class="dot" style="background:var(--orange);"></i>Aduana ${pctTax}%</span>
+        <span><i class="dot" style="background:var(--orange);"></i>Aduana/Colchón ${pctTax}%</span>
       </div>
     </div>
     <div class="sim-rows">
       <div class="sim-row"><span>Base (${fmtOrig(r.price_original, r.currency)} · TC $${Math.round(r.ars_per_usd).toLocaleString("es-AR")}/USD)</span><strong>${fmtARS(r.price_ars_base)}</strong></div>
       <div class="sim-row"><span>Comisión Proxy + Envío doméstico JP</span><span>${fmtARS(r.proxy_fee_ars + r.jp_domestic_ars)}</span></div>
+      ${handlingJpRow}
       <div class="sim-row"><span>Envío Internacional (US$${r.intl_shipping_usd} · ${modeLabel})</span><span>${fmtARS(r.intl_shipping_ars)}</span></div>
-      <div class="sim-row"><span>Aduana / Correo Argentino</span><span>${fmtARS(r.customs_tax_ars + r.customs_handling_ars)}</span></div>
+      <div class="sim-row"><span>Aduana + gestión (${escapeHtml(exemptNote)}${escapeHtml(customsFxNote)})</span><span>${fmtARS(r.customs_tax_ars + r.customs_handling_ars)}</span></div>
+      ${bufferRow}
       <div class="sim-row sim-total"><span>Total Landed Estimado</span><span>${fmtARS(r.price_ars_landed)}</span></div>
     </div>
-    <div class="sim-foot">Calculado con: ${escapeHtml(fxLbl + spreadTxt)} · ${escapeHtml(regLbl)}</div>
+    <div class="sim-foot">Calculado con: ${escapeHtml(fxLbl + spreadTxt)} · ${escapeHtml(regLbl)}${r.annual_quota_exhausted ? " · Cupo anual agotado" : ""}</div>
   `;
 }
 
@@ -2583,14 +2606,18 @@ document.addEventListener("DOMContentLoaded", async () => {
       f.elements.namedItem("fx_mode").value = "mep";
       f.elements.namedItem("payment_spread_pct").value = "4";
       f.elements.namedItem("shipping_mode").value = "consolidated";
+      if (f.elements.namedItem("consolidated_kits_per_parcel")) f.elements.namedItem("consolidated_kits_per_parcel").value = "2";
       f.elements.namedItem("ship_cons_small").value = "16";
       f.elements.namedItem("ship_cons_medium").value = "22";
       f.elements.namedItem("ship_cons_large").value = "32";
       f.elements.namedItem("ship_cons_xl").value = "48";
       f.elements.namedItem("customs_regime").value = "puerta_a_puerta";
-      f.elements.namedItem("customs_handling_ars").value = "4500";
+      f.elements.namedItem("customs_handling_ars").value = "9500";
+      if (f.elements.namedItem("use_official_fx_for_customs")) f.elements.namedItem("use_official_fx_for_customs").checked = true;
+      if (f.elements.namedItem("safety_buffer_pct")) f.elements.namedItem("safety_buffer_pct").value = "5";
+      if (f.elements.namedItem("round_up_ars_step")) f.elements.namedItem("round_up_ars_step").value = "1000";
       setFormDirty("landed-settings-form", true);
-      toast("Preset EMS Consolidado (MEP + 4% · Correo AR) cargado. Tocá 'Guardar parámetros' para recalcular.");
+      toast("Preset EMS Consolidado (MEP + 4% · 2 cajas/paq · +5% colchón) cargado. Tocá 'Guardar parámetros' para recalcular.");
     });
   }
 
@@ -2602,14 +2629,18 @@ document.addEventListener("DOMContentLoaded", async () => {
       f.elements.namedItem("fx_mode").value = "mep";
       f.elements.namedItem("payment_spread_pct").value = "4";
       f.elements.namedItem("shipping_mode").value = "consolidated";
+      if (f.elements.namedItem("consolidated_kits_per_parcel")) f.elements.namedItem("consolidated_kits_per_parcel").value = "2";
       f.elements.namedItem("ship_cons_small").value = "18";
       f.elements.namedItem("ship_cons_medium").value = "25";
       f.elements.namedItem("ship_cons_large").value = "36";
       f.elements.namedItem("ship_cons_xl").value = "52";
       f.elements.namedItem("customs_regime").value = "courier_privado";
       f.elements.namedItem("customs_handling_ars").value = "18000";
+      if (f.elements.namedItem("use_official_fx_for_customs")) f.elements.namedItem("use_official_fx_for_customs").checked = true;
+      if (f.elements.namedItem("safety_buffer_pct")) f.elements.namedItem("safety_buffer_pct").value = "5";
+      if (f.elements.namedItem("round_up_ars_step")) f.elements.namedItem("round_up_ars_step").value = "1000";
       setFormDirty("landed-settings-form", true);
-      toast("Preset UPS-D Courier Privado (MEP + 4% · 21% IVA · gestión $18k) cargado. Tocá 'Guardar parámetros' para recalcular.");
+      toast("Preset UPS-D Courier Privado (MEP + 4% · 2 cajas/paq · +5% colchón) cargado. Tocá 'Guardar parámetros' para recalcular.");
     });
   }
 
@@ -2625,6 +2656,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         proxy_fee_jpy: Number(fd.get("proxy_fee_jpy")),
         jp_domestic_shipping_jpy: Number(fd.get("jp_domestic_shipping_jpy")),
         shipping_mode: fd.get("shipping_mode"),
+        consolidated_kits_per_parcel: Math.max(1, Number(fd.get("consolidated_kits_per_parcel") || 2)),
+        mandarake_small_order_fee_jpy: Math.max(0, Number(fd.get("mandarake_small_order_fee_jpy") || 0)),
         intl_shipping_usd_consolidated: {
           small: Number(fd.get("ship_cons_small") || 23),
           medium: Number(fd.get("ship_cons_medium") || 30),
@@ -2632,9 +2665,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           xl: Number(fd.get("ship_cons_xl") || 60),
         },
         customs_regime: fd.get("customs_regime"),
+        annual_quota_exhausted: fd.get("annual_quota_exhausted") === "on",
+        use_official_fx_for_customs: fd.get("use_official_fx_for_customs") === "on",
         customs_handling_ars: Number(fd.get("customs_handling_ars")),
         customs_tax_pct: Number(fd.get("customs_tax_pct")),
         customs_exempt_usd: Number(fd.get("customs_exempt_usd")),
+        safety_buffer_pct: Math.max(0, Number(fd.get("safety_buffer_pct") || 0)),
+        round_up_ars_step: Math.max(0, Number(fd.get("round_up_ars_step") || 0)),
+        ar_local_shipping_ars: Math.max(0, Number(fd.get("ar_local_shipping_ars") || 0)),
         manual_fx_override: fd.get("manual_fx_override") === "on",
         manual_jpy_per_usd: Number(fd.get("manual_jpy_per_usd")),
         manual_ars_per_usd: Number(fd.get("manual_ars_per_usd")),

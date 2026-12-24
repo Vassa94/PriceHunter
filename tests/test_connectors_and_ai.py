@@ -1179,6 +1179,103 @@ def test_audit_fixes_phonetic_shiva_blurry_vision_multipack_cache_and_solaris_de
         assert conn.execute("SELECT adapter FROM stores WHERE slug = 'kinderland_ar'").fetchone()["adapter"] == "shopify"
 
 
+def test_landed_cost_conservative_proration_quota_mandarake_and_ar_shipping():
+    """Valida prorrateo consolidado, franquicia anual agotada, handling Mandarake, TC oficial aduana, colchón + redondeo arriba y envío AR."""
+    from pricehunter.db.database import DEFAULT_SETTINGS
+    from pricehunter.services.landed_cost import calculate_landed_cost
+
+    fx = {
+        "jpy_per_usd": 152.0,
+        "ars_per_usd_official": 1655.0,
+        "ars_per_usd_mep": 1663.0,
+        "ars_per_usd_card": 2150.0,
+    }
+    base_cfg = dict(DEFAULT_SETTINGS["landed_cost"])
+
+    # 1. Consolidado 2 cajas en Mandarake (<¥5.000): suma ¥500 handling, prorratea franquicia a US$25 y gestión / 2,
+    # liquida aduana a TC oficial ($1655) y redondea SIEMPRE hacia arriba a múltiplo de $1.000 tras +5% colchón.
+    bd_ok = calculate_landed_cost(
+        price_original=1800,
+        currency="JPY",
+        region="JP",
+        box_tier="small",
+        fx=fx,
+        landed_cfg=base_cfg,
+        store_adapter="mandarake",
+    )
+    assert bd_ok.kits_per_parcel == 2
+    assert bd_ok.effective_exempt_usd == 25.0
+    assert bd_ok.handling_jp_ars > 0  # ¥500 porque ¥1.800 < ¥5.000
+    assert bd_ok.customs_handling_ars == 4750.0  # $9.500 / 2
+    assert bd_ok.customs_ars_per_usd == 1655.0
+    assert bd_ok.price_ars_landed % 1000 == 0
+    raw_subtotal = (
+        bd_ok.price_ars_base
+        + bd_ok.proxy_fee_ars
+        + bd_ok.jp_domestic_ars
+        + bd_ok.handling_jp_ars
+        + bd_ok.intl_shipping_ars
+        + bd_ok.customs_tax_ars
+        + bd_ok.customs_handling_ars
+    )
+    assert bd_ok.price_ars_landed >= raw_subtotal * 1.05
+    assert bd_ok.safety_buffer_ars == round(bd_ok.price_ars_landed - raw_subtotal, 2)
+
+    # 2. Mandarake >= ¥5.000 NO cobra handling de pedido chico
+    bd_big = calculate_landed_cost(
+        price_original=5000,
+        currency="JPY",
+        region="JP",
+        box_tier="medium",
+        fx=fx,
+        landed_cfg=base_cfg,
+        store_adapter="mandarake",
+    )
+    assert bd_big.handling_jp_ars == 0.0
+
+    # 3. Franquicia anual agotada: franquicia efectiva = US$0 en Puerta a Puerta -> sube impuesto aduanero y total landed
+    cfg_exhausted = {**base_cfg, "annual_quota_exhausted": True}
+    bd_ex = calculate_landed_cost(
+        price_original=1800,
+        currency="JPY",
+        region="JP",
+        box_tier="small",
+        fx=fx,
+        landed_cfg=cfg_exhausted,
+        store_adapter="mandarake",
+    )
+    assert bd_ex.annual_quota_exhausted is True
+    assert bd_ex.effective_exempt_usd == 0.0
+    assert bd_ex.customs_tax_ars > bd_ok.customs_tax_ars + 15000
+    assert bd_ex.price_ars_landed > bd_ok.price_ars_landed
+
+    # 4. Courier Privado: 21% con cupo disponible vs 50% con cupo anual agotado
+    cfg_courier_ok = {**base_cfg, "customs_regime": "courier_privado", "annual_quota_exhausted": False}
+    cfg_courier_ex = {**base_cfg, "customs_regime": "courier_privado", "annual_quota_exhausted": True}
+    bd_c_ok = calculate_landed_cost(
+        price_original=4000, currency="JPY", region="JP", box_tier="medium", fx=fx, landed_cfg=cfg_courier_ok, store_adapter="hlj"
+    )
+    bd_c_ex = calculate_landed_cost(
+        price_original=4000, currency="JPY", region="JP", box_tier="medium", fx=fx, landed_cfg=cfg_courier_ex, store_adapter="hlj"
+    )
+    assert bd_c_ex.customs_tax_ars > bd_c_ok.customs_tax_ars * 2.2
+
+    # 5. Envío local AR: suma solo en tiendas sin envío gratis
+    cfg_ar_ship = {**base_cfg, "ar_local_shipping_ars": 8500.0}
+    bd_ar_paid = calculate_landed_cost(
+        price_original=64900, currency="ARS", region="AR", box_tier="small", fx=fx, landed_cfg=cfg_ar_ship, supports_free_shipping=False
+    )
+    bd_ar_free = calculate_landed_cost(
+        price_original=64900, currency="ARS", region="AR", box_tier="small", fx=fx, landed_cfg=cfg_ar_ship, supports_free_shipping=True
+    )
+    assert bd_ar_paid.price_ars_base == 64900.0
+    assert bd_ar_paid.local_shipping_ars == 8500.0
+    assert bd_ar_paid.price_ars_landed == 73400.0
+    assert bd_ar_free.local_shipping_ars == 0.0
+    assert bd_ar_free.price_ars_landed == 64900.0
+
+
+
 
 
 
