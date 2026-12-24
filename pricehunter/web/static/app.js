@@ -2646,43 +2646,52 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("landed-settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    await api("/api/settings/landed_cost", {
-      method: "PUT",
-      body: JSON.stringify({
-        fx_mode: fd.get("fx_mode"),
-        payment_spread_pct: Number(fd.get("payment_spread_pct") || 0),
-        proxy_name: fd.get("proxy_name"),
-        proxy_fee_jpy: Number(fd.get("proxy_fee_jpy")),
-        jp_domestic_shipping_jpy: Number(fd.get("jp_domestic_shipping_jpy")),
-        shipping_mode: fd.get("shipping_mode"),
-        consolidated_kits_per_parcel: Math.max(1, Number(fd.get("consolidated_kits_per_parcel") || 2)),
-        mandarake_small_order_fee_jpy: Math.max(0, Number(fd.get("mandarake_small_order_fee_jpy") || 0)),
-        intl_shipping_usd_consolidated: {
-          small: Number(fd.get("ship_cons_small") || 23),
-          medium: Number(fd.get("ship_cons_medium") || 30),
-          large: Number(fd.get("ship_cons_large") || 42),
-          xl: Number(fd.get("ship_cons_xl") || 60),
-        },
-        customs_regime: fd.get("customs_regime"),
-        annual_quota_exhausted: fd.get("annual_quota_exhausted") === "on",
-        use_official_fx_for_customs: fd.get("use_official_fx_for_customs") === "on",
-        customs_handling_ars: Number(fd.get("customs_handling_ars")),
-        customs_tax_pct: Number(fd.get("customs_tax_pct")),
-        customs_exempt_usd: Number(fd.get("customs_exempt_usd")),
-        safety_buffer_pct: Math.max(0, Number(fd.get("safety_buffer_pct") || 0)),
-        round_up_ars_step: Math.max(0, Number(fd.get("round_up_ars_step") || 0)),
-        ar_local_shipping_ars: Math.max(0, Number(fd.get("ar_local_shipping_ars") || 0)),
-        manual_fx_override: fd.get("manual_fx_override") === "on",
-        manual_jpy_per_usd: Number(fd.get("manual_jpy_per_usd")),
-        manual_ars_per_usd: Number(fd.get("manual_ars_per_usd")),
-      }),
-    });
-    setFormDirty("landed-settings-form", false);
-    toast("Parámetros guardados y precios Landed recalculados en todo el Radar");
-    await loadSettingsForms();
-    runSimulation();
-    loadOverview();
+    const form = e.target;
+    const btn = form.querySelector('button[type="submit"]');
+    const fd = new FormData(form);
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/settings/landed_cost", {
+        method: "PUT",
+        body: JSON.stringify({
+          fx_mode: fd.get("fx_mode"),
+          payment_spread_pct: Number(fd.get("payment_spread_pct") || 0),
+          proxy_name: fd.get("proxy_name"),
+          proxy_fee_jpy: Number(fd.get("proxy_fee_jpy") || 0),
+          jp_domestic_shipping_jpy: Number(fd.get("jp_domestic_shipping_jpy") || 0),
+          shipping_mode: fd.get("shipping_mode"),
+          consolidated_kits_per_parcel: Math.max(1, Math.round(Number(fd.get("consolidated_kits_per_parcel") || 2))),
+          mandarake_small_order_fee_jpy: Math.max(0, Number(fd.get("mandarake_small_order_fee_jpy") || 0)),
+          intl_shipping_usd_consolidated: {
+            small: Number(fd.get("ship_cons_small") || 18),
+            medium: Number(fd.get("ship_cons_medium") || 25),
+            large: Number(fd.get("ship_cons_large") || 36),
+            xl: Number(fd.get("ship_cons_xl") || 52),
+          },
+          customs_regime: fd.get("customs_regime"),
+          annual_quota_exhausted: fd.get("annual_quota_exhausted") === "on",
+          use_official_fx_for_customs: fd.get("use_official_fx_for_customs") === "on",
+          customs_handling_ars: Number(fd.get("customs_handling_ars") || 0),
+          customs_tax_pct: Number(fd.get("customs_tax_pct") || 0),
+          customs_exempt_usd: Number(fd.get("customs_exempt_usd") || 0),
+          safety_buffer_pct: Math.max(0, Number(fd.get("safety_buffer_pct") || 0)),
+          round_up_ars_step: Math.max(0, Number(fd.get("round_up_ars_step") || 0)),
+          ar_local_shipping_ars: Math.max(0, Number(fd.get("ar_local_shipping_ars") || 0)),
+          manual_fx_override: fd.get("manual_fx_override") === "on",
+          manual_jpy_per_usd: Number(fd.get("manual_jpy_per_usd") || 152),
+          manual_ars_per_usd: Number(fd.get("manual_ars_per_usd") || 1875),
+        }),
+      });
+      setFormDirty("landed-settings-form", false);
+      toast("Parámetros guardados y precios Landed recalculados en todo el Radar");
+      await loadSettingsForms();
+      runSimulation();
+      loadOverview();
+    } catch (err) {
+      toast(`Error al guardar parámetros: ${err.message || err}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   document.getElementById("ai-settings-form").addEventListener("submit", async (e) => {

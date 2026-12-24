@@ -19,7 +19,7 @@
   <link rel="stylesheet" href="/static/style.css?v={{ version }}-24" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-27" defer></script>
+  <script src="/static/app.js?v={{ version }}-28" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -335,7 +335,7 @@
               </label>
             </div>
             <label>Precio local en Argentina ($ ARS, opcional para comparar)
-              <input type="number" id="sim-local" value="" placeholder="Se autocompleta al elegir un kit o escribí uno" min="0" step="500" />
+              <input type="number" id="sim-local" value="" placeholder="Se autocompleta al elegir un kit o escribí uno" min="0" step="any" />
             </label>
             <button type="submit" class="btn btn-primary">Calcular desglose</button>
           </form>
@@ -351,7 +351,7 @@
               <span id="dirty-landed" class="badge badge-warn hidden">Sin guardar</span>
             </div>
           </div>
-          <form id="landed-settings-form" class="form-grid" data-dirty-badge="dirty-landed">
+          <form id="landed-settings-form" class="form-grid" data-dirty-badge="dirty-landed" novalidate>
             <div class="settings-group">
               <h3 class="group-title">1. Cotización y recargos</h3>
               <div class="inline-pair">
@@ -363,7 +363,7 @@
                   </select>
                 </label>
                 <label>Recargo pago/proxy (%)
-                  <input type="number" name="payment_spread_pct" step="0.5" min="0" max="60" />
+                  <input type="number" name="payment_spread_pct" step="any" min="0" max="60" />
                 </label>
               </div>
               <details class="adv-details">
@@ -377,8 +377,8 @@
                     <span>Usar cotización manual fija</span>
                   </label>
                   <div class="inline-pair">
-                    <label>JPY / USD manual <input type="number" name="manual_jpy_per_usd" step="0.5" /></label>
-                    <label>ARS / USD manual <input type="number" name="manual_ars_per_usd" step="10" /></label>
+                    <label>JPY / USD manual <input type="number" name="manual_jpy_per_usd" step="any" /></label>
+                    <label>ARS / USD manual <input type="number" name="manual_ars_per_usd" step="any" /></label>
                   </div>
                 </div>
               </details>
@@ -402,24 +402,24 @@
                 </label>
               </div>
               <div class="inline-pair">
-                <label>Comisión Proxy (¥) <input type="number" name="proxy_fee_jpy" step="50" /></label>
-                <label>Envío interno JP (¥) <input type="number" name="jp_domestic_shipping_jpy" step="50" /></label>
+                <label>Comisión Proxy (¥) <input type="number" name="proxy_fee_jpy" step="any" /></label>
+                <label>Envío interno JP (¥) <input type="number" name="jp_domestic_shipping_jpy" step="any" /></label>
               </div>
               <div class="inline-pair">
                 <label>Cajas por envío consolidado
                   <input type="number" name="consolidated_kits_per_parcel" min="1" max="10" step="1" title="Divide la franquicia USD 50 y la tasa fija de aduana entre N cajas del mismo paquete" />
                 </label>
                 <label>Handling Mandarake &lt;¥5.000 (¥)
-                  <input type="number" name="mandarake_small_order_fee_jpy" min="0" step="100" title="Recargo real de Mandarake en compras menores a ¥5.000" />
+                  <input type="number" name="mandarake_small_order_fee_jpy" min="0" step="any" title="Recargo real de Mandarake en compras menores a ¥5.000" />
                 </label>
               </div>
               <div class="inline-pair">
-                <label>Caja Chica (USD) <input type="number" name="ship_cons_small" step="1" /></label>
-                <label>Caja Mediana (USD) <input type="number" name="ship_cons_medium" step="1" /></label>
+                <label>Caja Chica (USD) <input type="number" name="ship_cons_small" step="any" /></label>
+                <label>Caja Mediana (USD) <input type="number" name="ship_cons_medium" step="any" /></label>
               </div>
               <div class="inline-pair">
-                <label>Caja Grande (USD) <input type="number" name="ship_cons_large" step="1" /></label>
-                <label>Caja XL (USD) <input type="number" name="ship_cons_xl" step="1" /></label>
+                <label>Caja Grande (USD) <input type="number" name="ship_cons_large" step="any" /></label>
+                <label>Caja XL (USD) <input type="number" name="ship_cons_xl" step="any" /></label>
               </div>
             </div>
 
@@ -441,7 +441,7 @@
                 <span>Liquidar aduana al Dólar Oficial BNA (realidad ARCA / Correo AR)</span>
               </label>
               <label>Tasa gestión Correo / Aduana por paquete ($ ARS)
-                <input type="number" name="customs_handling_ars" step="500" />
+                <input type="number" name="customs_handling_ars" step="any" />
               </label>
               <details class="adv-details" id="custom-customs-details">
                 <summary>
@@ -450,8 +450,8 @@
                 </summary>
                 <div class="adv-body">
                   <div class="inline-pair">
-                    <label>Arancel manual (%) <input type="number" name="customs_tax_pct" step="1" /></label>
-                    <label>Franquicia exenta (USD) <input type="number" name="customs_exempt_usd" step="5" /></label>
+                    <label>Arancel manual (%) <input type="number" name="customs_tax_pct" step="any" /></label>
+                    <label>Franquicia exenta (USD) <input type="number" name="customs_exempt_usd" step="any" /></label>
                   </div>
                 </div>
               </details>
@@ -461,7 +461,7 @@
               <h3 class="group-title">4. Colchón conservador y envío local AR</h3>
               <div class="inline-pair">
                 <label>Colchón seguridad JP (%)
-                  <input type="number" name="safety_buffer_pct" min="0" max="30" step="0.5" title="Margen extra hacia arriba sobre el Landed JP para no quedarse corto" />
+                  <input type="number" name="safety_buffer_pct" min="0" max="30" step="any" title="Margen extra hacia arriba sobre el Landed JP para no quedarse corto" />
                 </label>
                 <label>Redondeo hacia arriba (ARS)
                   <select name="round_up_ars_step">
@@ -472,7 +472,7 @@
                 </label>
               </div>
               <label>Envío local estimado en Argentina ($ ARS · 0 = retiro / sin sumar)
-                <input type="number" name="ar_local_shipping_ars" min="0" step="500" title="Se suma solo a tiendas AR que no tienen envío gratis (no a ML con envío gratis)" />
+                <input type="number" name="ar_local_shipping_ars" min="0" step="any" title="Se suma solo a tiendas AR que no tienen envío gratis (no a ML con envío gratis)" />
               </label>
             </div>
 
@@ -558,15 +558,15 @@
             <h2>Reglas y Umbrales de Arbitraje</h2>
             <span id="dirty-rules" class="badge badge-warn hidden">Sin guardar</span>
           </div>
-          <form id="rules-form" class="form-grid" data-dirty-badge="dirty-rules">
+          <form id="rules-form" class="form-grid" data-dirty-badge="dirty-rules" novalidate>
             <div class="settings-group">
               <h3 class="group-title">🇦🇷 Reglas de Argentina (foco principal)</h3>
               <div class="inline-pair">
                 <label>Margen "Conviene Local AR" (%)
-                  <input type="number" name="local_beats_import_margin_pct" step="1" />
+                  <input type="number" name="local_beats_import_margin_pct" step="any" />
                 </label>
                 <label>Oferta / Arbitraje entre tiendas AR (%)
-                  <input type="number" name="ar_arbitrage_discount_pct" step="1" />
+                  <input type="number" name="ar_arbitrage_discount_pct" step="any" />
                 </label>
               </div>
             </div>
@@ -578,14 +578,14 @@
               <div class="adv-body">
                 <div class="inline-pair">
                   <label>Liquidación MSRP máx. (ej. 0.72)
-                    <input type="number" name="msrp_max_ratio" step="0.02" min="0.2" max="1.0" />
+                    <input type="number" name="msrp_max_ratio" step="any" min="0.2" max="1.0" />
                   </label>
                   <label>Oportunidad JP vs AR (%)
-                    <input type="number" name="deal_vs_ar_discount_pct" step="1" />
+                    <input type="number" name="deal_vs_ar_discount_pct" step="any" />
                   </label>
                 </div>
                 <label>Arbitraje entre tiendas JP mín. (%)
-                  <input type="number" name="jp_arbitrage_discount_pct" step="1" />
+                  <input type="number" name="jp_arbitrage_discount_pct" step="any" />
                 </label>
               </div>
             </details>
@@ -597,10 +597,10 @@
               <div class="adv-body">
                 <div class="inline-pair">
                   <label>Cooldown antispam (horas)
-                    <input type="number" name="cooldown_hours" step="1" />
+                    <input type="number" name="cooldown_hours" step="any" />
                   </label>
                   <label>Baja extra para re-alertar (%)
-                    <input type="number" name="min_drop_retrigger_pct" step="1" />
+                    <input type="number" name="min_drop_retrigger_pct" step="any" />
                   </label>
                 </div>
               </div>
