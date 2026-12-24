@@ -971,7 +971,7 @@ def test_market_index_canonical_dedup_relink_and_delta_history(tmp_path: Path):
     t1, _, _, _ = canonicalize_title("RG 1/144 Tallgeese EW")
     t2, _, _, _ = canonicalize_title("Bandai RG Tallgeese Endless Waltz 1/144")
     t3, _, _, _ = canonicalize_title("RG 1/144 Tallgeese III")
-    assert t1 == t2 == "rg|ew|tallgeese"
+    assert t1 == t2 == "rg|tallgeese"
     assert t3 != t1
 
     # Grados distintos nunca se mezclan

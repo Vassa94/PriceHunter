@@ -1275,6 +1275,52 @@ def test_landed_cost_conservative_proration_quota_mandarake_and_ar_shipping():
     assert bd_ar_free.price_ars_landed == 64900.0
 
 
+def test_market_index_merges_mg_epyon_ew_ver20_and_store_noise_tags(tmp_path: Path):
+    """MG Epyon EW (Hadouken) y MG Epyon (ML) se fusionan en mg|epyon mostrando el menor precio AR, sin fusionar Wing EW vs Wing TV."""
+    from pricehunter.services.market_index import MarketIndexService, canonicalize_title
+
+    ck_had, name_had, _, _ = canonicalize_title("BANDAI MG 1/100 GUNDAM EPYON EW VER MODEL KIT")
+    ck_ml, _, _, _ = canonicalize_title("MG 1/100 Gundam Epyon")
+    assert ck_had == ck_ml == "mg|epyon"
+    assert not name_had.endswith("Ver") and not name_had.endswith("Ver.")
+
+    # Wing EW SÍ se mantiene separado de Wing TV
+    ck_wing_ew, _, _, _ = canonicalize_title("RG 1/144 Wing Gundam EW")
+    ck_wing_tv, _, _, _ = canonicalize_title("RG 1/144 Wing Gundam")
+    assert ck_wing_ew == "rg|ew|wing"
+    assert ck_wing_tv == "rg|wing"
+
+    # Bare "2.0" se fusiona con "Ver. 2.0", y tags de tienda "(3l)" / "Jap" / "15+ Notation" se ignoran
+    assert canonicalize_title("MG 1/100 Gundam Freedom 2.0")[0] == canonicalize_title("MG 1/100 Freedom Gundam Ver. 2.0")[0] == "mg|freedom|ver20"
+    assert canonicalize_title("RG 1/144 Wing Gundam Zero (3l)")[0] == canonicalize_title("RG 1/144 Wing Gundam Zero")[0] == "rg|wing|zero"
+    assert canonicalize_title("RG 1/144 Gundam Unicorn Jap")[0] == canonicalize_title("RG 1/144 Gundam Unicorn")[0] == "rg|unicorn"
+    assert canonicalize_title("RG 1/144 Sazabi Clear Color 15+ Notation Limited")[0] == canonicalize_title("RG 1/144 Sazabi Clear Color")[0]
+
+    # En MarketIndexService, Hadouken ($197.900) gana como mejor AR frente a ML ($278.000) bajo una sola entrada
+    db = Database(tmp_path / "epyon_merge.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        conn.execute("UPDATE stores SET enabled = 1 WHERE slug IN ('mercadolibre_ar', 'gunpla_ar')")
+        st_ml = dict(conn.execute("SELECT * FROM stores WHERE slug = 'mercadolibre_ar'").fetchone())
+        st_ar = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+    mkt = MarketIndexService(db)
+    mkt.ingest_store_items(
+        st_ml,
+        [RawListing(external_id="ml_ep", title="MG 1/100 Gundam Epyon", url="https://ml/ep", price_original=278000, currency="ARS")],
+    )
+    mkt.ingest_store_items(
+        st_ar,
+        [RawListing(external_id="had_ep", title="BANDAI MG 1/100 GUNDAM EPYON EW VER MODEL KIT", url="https://hadouken/ep", price_original=197900, currency="ARS")],
+    )
+    res = mkt.list_grouped(q="epyon", grade="MG")
+    assert len(res["items"]) == 1
+    row = res["items"][0]
+    assert row["canonical_key"] == "mg|epyon"
+    assert row["stores_count"] == 2
+    assert row["best_ar"]["price_ars_base"] == 197900.0
+
+
+
 
 
 

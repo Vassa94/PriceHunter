@@ -92,6 +92,13 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                     logger.info("Índice global de mercado inicializado desde caché (%d ofertas)", bf["upserted"])
             except Exception:
                 pass
+        else:
+            try:
+                recan = scanner.market_index.recanonicalize_all()
+                if recan:
+                    logger.info("Índice global de mercado re-canonicalizado al iniciar (%d ofertas actualizadas)", recan)
+            except Exception:
+                pass
         if not cfg.disable_scheduler:
             scanner.start_scheduler()
             logger.info("Scheduler PriceHunter iniciado. Próximas corridas: %s", scanner.next_runs())

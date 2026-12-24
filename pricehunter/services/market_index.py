@@ -58,20 +58,23 @@ _SERIES_SUBTITLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bpara\s+armar\b", re.I), " "),
     (re.compile(r"\bsin\s+armar\b", re.I), " "),
     (re.compile(r"\bver\.?\s*ka\b", re.I), " verka "),
-    (re.compile(r"\bver\.?\s*2\.0\b", re.I), " ver20 "),
-    (re.compile(r"\bver\.?\s*1\.5\b", re.I), " ver15 "),
-    (re.compile(r"\bver\.?\s*3\.0\b", re.I), " ver30 "),
+    (re.compile(r"\b(?:ver\.?\s*)?2\.0\b", re.I), " ver20 "),
+    (re.compile(r"\b(?:ver\.?\s*)?1\.5\b", re.I), " ver15 "),
+    (re.compile(r"\b(?:ver\.?\s*)?3\.0\b", re.I), " ver30 "),
+    (re.compile(r"\bzaku\s+2\b", re.I), " zaku ii "),
+    (re.compile(r"\b\d+\+\s*notation\b", re.I), " "),
     (re.compile(r"\bside[\s\-]*f\b", re.I), " fukuoka "),
 )
 
 _FILLER_TOKENS = {
     "bandai", "spirits", "namco", "hobby", "gunpla", "gundam", "model", "kit",
     "plamo", "plastic", "maqueta", "figura", "figuras", "muneco", "juguete",
-    "original", "nuevo", "nueva", "japon", "japan", "importado", "sellado",
-    "envio", "gratis", "stock", "disponible", "coleccion", "coleccionable",
-    "unbuilt", "new", "scale", "escala", "action", "figure", "ver", "version",
+    "original", "nuevo", "nueva", "japon", "jap", "japan", "importado", "sellado",
+    "envio", "gratis", "stock", "disponible", "coleccion", "coleccionable", "collection",
+    "unbuilt", "new", "scale", "escala", "action", "figure", "ver", "version", "modelo",
     "estandar", "standard", "edicion", "edition", "exclusiva", "exclusivo",
     "exclusive", "limited", "limitada", "limitado", "molde", "moderno", "revive",
+    "3l", "notation",
     "hg", "hguc", "hgce", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd",
     "hgbdr", "hggq", "hgfc", "hgaw", "rg", "mg", "mgex", "mgsd", "pg", "pgu",
     "sd", "sdex", "sdcs", "eg", "fg", "fm", "re", "high", "real", "master",
@@ -84,6 +87,10 @@ _FILLER_TOKENS = {
     "kidou", "senshi", "shin", "shinseiki", "senki", "suisei", "majo",
     "tekketsu", "orphans", "naka", "pocket", "sensou", "accion",
 }
+
+# Suits de Gundam Wing cuyos moldes MG/RG/PG retail son únicamente diseño EW (algunos vendedores ponen "EW" y otros lo omiten).
+# NO incluye Wing / Wing Zero porque sí tienen versiones TV vs EW completamente distintas.
+_EW_ONLY_SUITS = {"epyon", "deathscythe", "heavyarms", "sandrock", "shenlong", "tallgeese", "altron", "nataku"}
 
 # Códigos de catálogo puros (ej. oz-13ms, xxxg-01h, xvx-016, asw-g-08, msn-04) que pueden omitirse si el nombre está presente.
 # NO incluye códigos con sufijos de variante especial como msn-04ff (ff) o rx-78-2 cuando no hay otro nombre.
@@ -147,6 +154,8 @@ _SPECIAL_CASE_TOKENS = {
 
 _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\(\s*\d{6,8}\s*\)", re.I), " "),
+    (re.compile(r"\(\s*3l\s*\)", re.I), " "),
+    (re.compile(r"\b\d+\+\s*notation\b", re.I), " "),
     (re.compile(r"(?:^|\s)(?:#|no\.?\s*)\d{1,3}\b\s*[-–:|]?", re.I), " "),
     (re.compile(r"(?<!p-)\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
     (re.compile(r"\b(?:mobile\s+suit\s+gundam|mobile\s+suit)\b", re.I), " "),
@@ -174,9 +183,10 @@ _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         " ",
     ),
     (re.compile(r"\bver\.?\s*ka\b", re.I), " Ver.Ka "),
-    (re.compile(r"\bver\.?\s*2\.0\b", re.I), " Ver. 2.0 "),
-    (re.compile(r"\bver\.?\s*1\.5\b", re.I), " Ver. 1.5 "),
-    (re.compile(r"\bver\.?\s*3\.0\b", re.I), " Ver. 3.0 "),
+    (re.compile(r"\b(?:ver\.?\s*)?2\.0\b", re.I), " Ver. 2.0 "),
+    (re.compile(r"\b(?:ver\.?\s*)?1\.5\b", re.I), " Ver. 1.5 "),
+    (re.compile(r"\b(?:ver\.?\s*)?3\.0\b", re.I), " Ver. 3.0 "),
+    (re.compile(r"\bver\.?(?=\s*$)", re.I), " "),
     (re.compile(r"\bex[\s\-]+standard\b", re.I), " EX-Standard "),
 )
 
@@ -357,6 +367,11 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
         fallback = re.sub(r"[^a-z0-9]+", "-", _strip_accents(raw).lower()).strip("-")[:60] or "unknown"
         return f"{grade.lower()}|{fallback}", raw[:120], grade, scale
 
+    # En suits de Wing donde el único molde MG/RG/PG es diseño EW (Epyon, Deathscythe, Tallgeese, etc.),
+    # quitar el token redundante "ew" para que "MG Gundam Epyon EW Ver." y "MG Gundam Epyon" se fusionen en una sola fila.
+    if grade in ("MG", "RG", "PG") and "ew" in kept and "wing" not in kept and any(s in kept for s in _EW_ONLY_SUITS):
+        kept = [t for t in kept if t != "ew"]
+
     # Orden alfabético estable: "RG Gundam Epyon" == "Epyon RG 1/144 Bandai" -> "rg|epyon"
     sorted_tokens = sorted(kept)[:6]
     key = f"{grade.lower()}|{'|'.join(sorted_tokens)}"
@@ -416,7 +431,7 @@ class MarketIndexService:
             ident_by_ext = {str(r["external_id"]): dict(r) for r in ident_rows}
 
             # Cargar kits activos de Watchlist para vincular títulos JP/EN/AR al mismo canonical_key (Tier 2)
-            wl_kits = [dict(r) for r in conn.execute("SELECT id, name, grade, scale, msrp_jpy, jan_code, queries_jp, queries_en, queries_ar, required_keywords FROM kits").fetchall()]
+            wl_kits = [dict(r) for r in conn.execute("SELECT id, name, grade, scale, msrp_jpy, jan_code, queries_jp, queries_en, queries_ar, required_keywords, excluded_keywords FROM kits").fetchall()]
             wl_canonical: list[tuple[dict[str, Any], str, str, str, str]] = []
             for k in wl_kits:
                 ck, _, cg, cs = canonicalize_title(str(k["name"]), grade_hint=str(k.get("grade") or ""))
@@ -475,6 +490,21 @@ class MarketIndexService:
                             except Exception:
                                 pass
                             if MercadoLibreARConnector.match_catalog_for_kit([item], wk, query_ar=q_ar, max_results=1):
+                                # Respetar excluded_keywords del kit (ej. no meter Special Coating / Clear Color en el kit estándar)
+                                raw_excl = wk.get("excluded_keywords") or "[]"
+                                try:
+                                    excl_list = json.loads(raw_excl) if isinstance(raw_excl, str) else list(raw_excl)
+                                except Exception:
+                                    excl_list = []
+                                low_t = _strip_accents(item.title).lower()
+                                raw_t_low = item.title.lower()
+                                if any(
+                                    (ex_l := _strip_accents(str(ex)).lower().strip())
+                                    and (ex_l in low_t or str(ex).lower().strip() in raw_t_low)
+                                    for ex in excl_list
+                                    if len(str(ex).strip()) >= 3
+                                ):
+                                    continue
                                 # Piso anti-bootleg en ML AR: descartar si vale menos de 12x MSRP en yenes (ej. RG ¥3.500 < $42.000)
                                 wk_msrp = int(wk.get("msrp_jpy") or 0)
                                 if store_slug == "mercadolibre_ar" and wk_msrp >= 2000 and ars_base < wk_msrp * 12.0:
@@ -682,12 +712,20 @@ class MarketIndexService:
             except Exception as exc:
                 logger.debug("Error backfill mercado para %s: %s", st["slug"], exc)
 
-        # Re-estandarizar también cualquier oferta previa que no haya estado en el último caché (respetando identidades IA)
+        self.recanonicalize_all()
+        return {"upserted": total_upserted, "snapshots": total_snapshots}
+
+    def recanonicalize_all(self) -> int:
+        """Re-estandariza claves canónicas de market_offers + market_price_history (0 HTTP, respeta identidades IA)."""
+        updated = 0
         with self.db.connect() as conn:
-            ident_exts = {
-                (str(r["store_slug"]), str(r["external_id"]))
+            ident_map = {
+                (str(r["store_slug"]), str(r["external_id"])): (
+                    str(r["identified_name"] or "").strip(),
+                    str(r["identified_grade"] or "").strip(),
+                )
                 for r in conn.execute(
-                    "SELECT store_slug, external_id FROM listing_identities WHERE identified_name != ''"
+                    "SELECT store_slug, external_id, identified_name, identified_grade FROM listing_identities WHERE identified_name != ''"
                 ).fetchall()
             }
             rows = conn.execute(
@@ -702,14 +740,17 @@ class MarketIndexService:
                 for r in conn.execute("SELECT name, grade FROM kits").fetchall()
             }
             for r in rows:
-                if (str(r["store_slug"]), str(r["external_id"])) in ident_exts:
-                    continue
-                new_ck, new_name, new_grade, new_scale = canonicalize_title(str(r["title"] or ""))
-                if new_ck in wl_keys:
-                    new_name = wl_keys[new_ck]
+                ident = ident_map.get((str(r["store_slug"]), str(r["external_id"])))
+                if ident:
+                    new_ck, _, new_grade, new_scale = canonicalize_title(ident[0], grade_hint=ident[1])
+                    new_name = ident[0]
+                else:
+                    new_ck, new_name, new_grade, new_scale = canonicalize_title(str(r["title"] or ""))
+                    if new_ck in wl_keys:
+                        new_name = wl_keys[new_ck]
                 if (
                     new_ck != r["canonical_key"]
-                    or new_name != r["canonical_name"]
+                    or new_name[:120] != r["canonical_name"]
                     or new_grade != r["grade"]
                     or new_scale != r["scale"]
                 ):
@@ -721,7 +762,8 @@ class MarketIndexService:
                         "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
                         (new_ck, int(r["id"])),
                     )
-        return {"upserted": total_upserted, "snapshots": total_snapshots}
+                    updated += 1
+        return updated
 
     def list_grouped(
         self,
