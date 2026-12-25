@@ -169,9 +169,16 @@ def build_proxy_url(original_url: str, proxy_name: str = "JPFans") -> str:
 def check_not_blocked(html: str, status_code: int) -> None:
     if status_code in (403, 429, 503):
         raise ConnectorBlockedError(f"HTTP {status_code} (posible rate-limit o protección anti-bot)")
-    snippet = (html or "")[:6000].lower()
-    if any(marker in snippet for marker in ANTIBOT_MARKERS):
-        raise ConnectorBlockedError("Página protegida por verificación anti-bot/CAPTCHA")
+    raw = html or ""
+    snippet = raw[:6000].lower()
+    # Páginas de tienda completas (>50 KB con markup de productos/JSON-LD) a veces mencionan "recaptcha"/"captcha"
+    # en scripts de configuración del <head> sin ser un bloqueo real.
+    is_full_storefront = len(raw) > 50_000 and ("application/ld+json" in raw.lower() or "product" in snippet)
+    for marker in ANTIBOT_MARKERS:
+        if marker in snippet:
+            if marker == "captcha" and is_full_storefront:
+                continue
+            raise ConnectorBlockedError("Página protegida por verificación anti-bot/CAPTCHA")
 
 
 class BaseConnector(ABC):
@@ -440,6 +447,11 @@ class BaseConnector(ABC):
             visited_urls.add(next_url)
             try:
                 html = await self.fetch_text(client, next_url)
+            except ConnectorBlockedError as exc:
+                if page > 1 and combined:
+                    logger.warning("[%s] Bloqueo parcial en página %d tras %d ítems: %s", self.slug, page, len(combined), exc)
+                    break
+                raise
             except httpx.HTTPStatusError as exc:
                 if page > 1 and exc.response is not None and exc.response.status_code == 404:
                     break

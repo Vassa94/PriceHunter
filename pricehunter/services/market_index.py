@@ -26,7 +26,7 @@ _GRADE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "HG",
         "1/144",
         re.compile(
-            r"\b(?:hguc|hgce|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade)\b",
+            r"\b(?:hguc|hgce|hgcc|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade)\b",
             re.I,
         ),
     ),
@@ -57,6 +57,12 @@ _SERIES_SUBTITLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bmodel\s+kit\b", re.I), " "),
     (re.compile(r"\bpara\s+armar\b", re.I), " "),
     (re.compile(r"\bsin\s+armar\b", re.I), " "),
+    (re.compile(r"\bpremium\s+bandai\b", re.I), " p-bandai "),
+    (re.compile(r"\bhi[\s\-]+nu\b", re.I), " hi-nu "),
+    (re.compile(r"\bex[\s\-]+standard\b", re.I), " ex-standard "),
+    (re.compile(r"\boo(?=\s+(?:raiser|gundam|qan))\b", re.I), " 00 "),
+    (re.compile(r"\b1[\-:/](?:144|100|60|72|48)\b", re.I), " "),
+    (re.compile(r"\b\d+\s*cm\b", re.I), " "),
     (re.compile(r"\bver\.?\s*ka\b", re.I), " verka "),
     (re.compile(r"\b(?:ver\.?\s*)?2\.0\b", re.I), " ver20 "),
     (re.compile(r"\b(?:ver\.?\s*)?1\.5\b", re.I), " ver15 "),
@@ -67,15 +73,15 @@ _SERIES_SUBTITLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _FILLER_TOKENS = {
-    "bandai", "spirits", "namco", "hobby", "gunpla", "gundam", "model", "kit",
-    "plamo", "plastic", "maqueta", "figura", "figuras", "muneco", "juguete",
-    "original", "nuevo", "nueva", "japon", "jap", "japan", "importado", "sellado",
+    "bandai", "spirits", "spirit", "bandaispirits", "namco", "hobby", "gunpla", "gundam", "gudam", "model", "kit",
+    "plamo", "plastic", "maqueta", "figura", "figuras", "figur", "muneco", "juguete", "piezas",
+    "original", "nuevo", "nueva", "japon", "jap", "jp", "japan", "importado", "sellado",
     "envio", "gratis", "stock", "disponible", "coleccion", "coleccionable", "collection",
     "unbuilt", "new", "scale", "escala", "action", "figure", "ver", "version", "modelo",
     "estandar", "standard", "edicion", "edition", "exclusiva", "exclusivo",
     "exclusive", "limited", "limitada", "limitado", "molde", "moderno", "revive",
-    "3l", "notation",
-    "hg", "hguc", "hgce", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd",
+    "3l", "notation", "indicated", "0083", "uc", "nt",
+    "hg", "hguc", "hgce", "hgcc", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd",
     "hgbdr", "hggq", "hgfc", "hgaw", "rg", "mg", "mgex", "mgsd", "pg", "pgu",
     "sd", "sdex", "sdcs", "eg", "fg", "fm", "re", "high", "real", "master",
     "perfect", "entry", "first", "full", "mechanics", "grade", "super", "deformed",
@@ -95,12 +101,12 @@ _EW_ONLY_SUITS = {"epyon", "deathscythe", "heavyarms", "sandrock", "shenlong", "
 # Códigos de catálogo puros (ej. oz-13ms, xxxg-01h, xvx-016, asw-g-08, msn-04) que pueden omitirse si el nombre está presente.
 # NO incluye códigos con sufijos de variante especial como msn-04ff (ff) o rx-78-2 cuando no hay otro nombre.
 _GENERIC_MODEL_CODE_RE = re.compile(
-    r"^(?:oz|xxxg|xvx|asw|zgmf|stts|gn|gat|zgm|rms|rgm|amx|msz|rx|ms|msn|ymx|gf13|gny|cb|svms|eb|v08|edm|md|cfp|gnx|rge|age|xvm)[\-][a-z0-9\-]+$",
+    r"^(?:oz|xxxg|xvx|asw|zgmf|stts|gn|gnr|gnt|gat|zgm|rms|rgm|amx|msz|rx|ms|msm|msn|ymx|gf13|gny|cb|svms|eb|v08|edm|md|cfp|gnx|rge|age|xvm|agx|fa|lm|rtx|tx|wd|mbf|rb|gx)[\-]?[a-z0-9\-]*\d[a-z0-9\-]*$",
     re.I,
 )
-_VARIANT_CODE_KEEP_RE = re.compile(r"(?:04ff|ff$|f91|rx-78|ms-06[sc]?$|gp0\d)", re.I)
+_VARIANT_CODE_KEEP_RE = re.compile(r"(?:04ff|93ff|ff$|f91|rx-78|ms-06[sc]?$|gp0\d)", re.I)
 
-# Descarte rápido de accesorios/herramientas/bootlegs que no son model kits oficiales
+# Descarte rápido de accesorios/herramientas/figuras prearmadas/bootlegs que no son model kits oficiales
 _NOISE_PATTERNS = (
     "decal", "calcoman", "water slide", "水転写", "action base", "stand base",
     "nipper", "alicate", "pinza", "gundam marker", "marcador", "pintura",
@@ -108,6 +114,18 @@ _NOISE_PATTERNS = (
     "metal parts", "etching", "エッチング", "led unit", "solo caja", "manual",
     "alternativo", "generico", "imitacion", "bootleg", "daban", "tipo bandai",
     "estilo bandai", "sin caja", "replica", "gao gao", "dragon momoko",
+    "robot damashii", "metal robot", "metal build", "gundam universe",
+    "fix figuration", "g.f.f.m.c", "hcm pro", "nxedge", "chogokin",
+    "gashapon", "tamashii nations", "s.h.figuarts", "figuarts", "banpresto",
+    "vibration stars", "warhammer", "games workshop", "funko", "nendoroid",
+    "figma", "pop up parade", "expansion parts", "expansion set", "option parts",
+    "effect parts", "effect set", "builders parts", "manipulators", "hdm-", "lotecito",
+)
+
+_EDITION_GUARD_TOKENS = (
+    "clear color", "solid clear", "mechanical clear", "special coating",
+    "titanium finish", "cross contrast", "ichiban kuji", "ichibankuji",
+    "effect set", "fin funnel effect", "hws", "rx-93ff", "msn-04ff", "side-f",
 )
 
 
@@ -316,7 +334,18 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
     if grade == "OTHER" and grade_hint and grade_hint.upper() != "OTHER":
         grade = grade_hint.upper()
 
-    work = _strip_accents(raw)
+    # Normalizar letra griega ν/Ν (RG Hi-Ν / RX-93 ν Gundam) y apóstrofes tipográficos antes de pasar a ASCII
+    pre = (
+        raw.replace("Hi-ν", "Hi-Nu")
+        .replace("Hi-Ν", "Hi-Nu")
+        .replace("hi-ν", "hi-nu")
+        .replace("ν", " nu ")
+        .replace("Ν", " nu ")
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("´", "'")
+    )
+    work = _strip_accents(pre)
     # Quitar SKUs Bandai de 6-7 dígitos (2655094, 5065588), números de índice (#38, No. 234) y años entre paréntesis
     work = re.sub(r"\b(?:2\d{6}|50\d{5}|\d{6,8})\b", " ", work)
     work = re.sub(r"(?:#|no\.?\s*)\d{1,3}\b", " ", work, flags=re.I)
@@ -325,24 +354,30 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
     for pat, repl in _SERIES_SUBTITLE_PATTERNS:
         work = pat.sub(repl, work)
 
+    # Quitar posesivos ('s) tras limpiar subtítulos como "Char's Counterattack" para que "Char’s" == "Char's" == "Char"
+    work = re.sub(r"['`]s\b", " ", work, flags=re.I)
+
     # Normalizar caracteres manteniendo guiones dentro de códigos (ej. rx-78-2, msn-04ff)
     work = re.sub(r"[^a-zA-Z0-9\-]+", " ", work.lower())
     raw_tokens = [t.strip("-") for t in work.split() if t.strip("-")]
 
-    # Filtrar tokens genéricos / ruido
+    # Filtrar tokens genéricos / ruido (conservar "00" porque identifica a 00 Gundam / 00 Raiser)
     meaningful: list[str] = []
     seen_tok: set[str] = set()
     for tok in raw_tokens:
         if tok in _FILLER_TOKENS:
             continue
-        if tok.isdigit() and len(tok) <= 3:
-            # Conservar solo si es parte de número de modelo aislado corto relevante no trivial
+        if tok.isdigit() and len(tok) <= 3 and tok != "00":
             continue
         if len(tok) == 1 and tok not in ("v", "x", "z", "f", "g"):
             continue
         if tok not in seen_tok:
             seen_tok.add(tok)
             meaningful.append(tok)
+
+    # Normalizar "V Gundam RX-93" (sin ff) -> "nu" para fusionar "EG 1/144 V Gundam RX-93" con "EG 1/144 Nu Gundam"
+    if "rx-93" in meaningful and "v" in meaningful and "nu" not in meaningful and "hi-nu" not in meaningful:
+        meaningful = ["nu" if t == "v" else t for t in meaningful]
 
     # Separar códigos de catálogo genéricos vs palabras de nombre del Mobile Suit
     non_code_words = [t for t in meaningful if not _GENERIC_MODEL_CODE_RE.match(t)]
@@ -353,6 +388,9 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
             t for t in meaningful
             if (not _GENERIC_MODEL_CODE_RE.match(t)) or bool(_VARIANT_CODE_KEEP_RE.search(t))
         ]
+        # Si ya figura "char" + "zaku", quitar código redundante ms-06s para unir "MS-06S Char's Zaku II" y "Char's Zaku II"
+        if "char" in kept and "zaku" in kept and "ms-06s" in kept:
+            kept = [t for t in kept if t != "ms-06s"]
     else:
         kept = meaningful
 
@@ -476,12 +514,19 @@ class MarketIndexService:
                     else:
                         ck, cname, grade, scale = canonicalize_title(item.title)
                 else:
-                    # Tier 2: si coincide claramente con un kit de Watchlist (sin contradecir grado ni caer bajo piso anti-bootleg ML)
+                    # Tier 2: si coincide claramente con un kit de Watchlist (exigiendo coincidencia de grado para no mezclar OTHER/figuras)
                     item_grade_raw, _ = extract_grade_and_scale(item.title)
                     matched_wl = None
                     if is_valid and item.in_stock:
+                        low_t = _strip_accents(item.title).lower()
+                        raw_t_low = item.title.lower()
                         for wk, wck, wname, wgrade, wscale in wl_canonical:
-                            if item_grade_raw != "OTHER" and wgrade != "OTHER" and item_grade_raw != wgrade:
+                            # Si el kit de Watchlist tiene grado concreto (RG/MG/HG), NO absorber ítems sin grado ("OTHER")
+                            if wgrade != "OTHER" and item_grade_raw != wgrade:
+                                continue
+                            # No mezclar ediciones limitadas (Clear Color, Special Coating, Ichiban Kuji, HWS, RX-93ff) en el kit estándar
+                            wname_low = _strip_accents(wname).lower()
+                            if any(ed in low_t and ed not in wname_low for ed in _EDITION_GUARD_TOKENS):
                                 continue
                             q_ar = ""
                             try:
@@ -496,8 +541,6 @@ class MarketIndexService:
                                     excl_list = json.loads(raw_excl) if isinstance(raw_excl, str) else list(raw_excl)
                                 except Exception:
                                     excl_list = []
-                                low_t = _strip_accents(item.title).lower()
-                                raw_t_low = item.title.lower()
                                 if any(
                                     (ex_l := _strip_accents(str(ex)).lower().strip())
                                     and (ex_l in low_t or str(ex).lower().strip() in raw_t_low)
@@ -716,21 +759,25 @@ class MarketIndexService:
         return {"upserted": total_upserted, "snapshots": total_snapshots}
 
     def recanonicalize_all(self) -> int:
-        """Re-estandariza claves canónicas de market_offers + market_price_history (0 HTTP, respeta identidades IA)."""
+        """Re-estandariza claves canónicas y filtro de ruido en market_offers + market_price_history (0 HTTP)."""
+        from pricehunter.services.ai_classifier import detect_multipack
+
         updated = 0
         with self.db.connect() as conn:
             ident_map = {
                 (str(r["store_slug"]), str(r["external_id"])): (
                     str(r["identified_name"] or "").strip(),
                     str(r["identified_grade"] or "").strip(),
+                    bool(r["is_authentic_official"])
+                    and str(r["condition"] or "") not in ("built", "junk_parts", "accessory_only"),
                 )
                 for r in conn.execute(
-                    "SELECT store_slug, external_id, identified_name, identified_grade FROM listing_identities WHERE identified_name != ''"
+                    "SELECT store_slug, external_id, identified_name, identified_grade, is_authentic_official, condition FROM listing_identities WHERE identified_name != ''"
                 ).fetchall()
             }
             rows = conn.execute(
                 """
-                SELECT o.id, o.external_id, o.title, o.canonical_key, o.canonical_name, o.grade, o.scale, s.slug AS store_slug
+                SELECT o.id, o.external_id, o.title, o.canonical_key, o.canonical_name, o.grade, o.scale, o.is_valid, s.slug AS store_slug
                 FROM market_offers o
                 JOIN stores s ON s.id = o.store_id
                 """
@@ -740,23 +787,32 @@ class MarketIndexService:
                 for r in conn.execute("SELECT name, grade FROM kits").fetchall()
             }
             for r in rows:
+                title_str = str(r["title"] or "")
                 ident = ident_map.get((str(r["store_slug"]), str(r["external_id"])))
                 if ident:
                     new_ck, _, new_grade, new_scale = canonicalize_title(ident[0], grade_hint=ident[1])
                     new_name = ident[0]
+                    new_valid = int(ident[2] and (not is_accessory_or_tool(title_str)) and (not detect_multipack(title_str)))
                 else:
-                    new_ck, new_name, new_grade, new_scale = canonicalize_title(str(r["title"] or ""))
+                    new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
                     if new_ck in wl_keys:
                         new_name = wl_keys[new_ck]
+                    # Conservar descartes previos (ej. piso anti-bootleg ML) y aplicar nuevos filtros de figuras/accesorios
+                    new_valid = int(
+                        bool(r["is_valid"])
+                        and (not is_accessory_or_tool(title_str))
+                        and (not detect_multipack(title_str))
+                    )
                 if (
                     new_ck != r["canonical_key"]
                     or new_name[:120] != r["canonical_name"]
                     or new_grade != r["grade"]
                     or new_scale != r["scale"]
+                    or new_valid != int(r["is_valid"])
                 ):
                     conn.execute(
-                        "UPDATE market_offers SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ? WHERE id = ?",
-                        (new_ck, new_name[:120], new_grade, new_scale, int(r["id"])),
+                        "UPDATE market_offers SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ?, is_valid = ? WHERE id = ?",
+                        (new_ck, new_name[:120], new_grade, new_scale, new_valid, int(r["id"])),
                     )
                     conn.execute(
                         "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",

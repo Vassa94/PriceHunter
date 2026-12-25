@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 async def fetch_and_store_fx(db: Database, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
     """Actualiza las cotizaciones JPY/USD y USD/ARS (Oficial, MEP, Tarjeta) en SQLite."""
     owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=12.0)
+    http = client or httpx.AsyncClient(timeout=12.0, follow_redirects=True)
     prev = db.get_latest_fx()
 
     jpy_per_usd = float(prev["jpy_per_usd"])
@@ -25,18 +25,22 @@ async def fetch_and_store_fx(db: Database, client: httpx.AsyncClient | None = No
     sources: list[str] = []
 
     try:
-        # 1. JPY por USD
+        # 1. JPY por USD (Frankfurter v1 con follow_redirects; si no responde 200 o falla, cae a open.er-api.com)
+        jpy_updated = False
         try:
-            r_jpy = await http.get("https://api.frankfurter.app/latest?from=USD&to=JPY")
+            r_jpy = await http.get("https://api.frankfurter.dev/v1/latest?base=USD&symbols=JPY", follow_redirects=True)
             if r_jpy.status_code == 200:
                 rate = float(r_jpy.json()["rates"]["JPY"])
                 if rate > 50:
                     jpy_per_usd = rate
                     sources.append("frankfurter")
+                    jpy_updated = True
         except Exception as exc:
             logger.warning("Fallo Frankfurter JPY/USD, intentando respaldo: %s", exc)
+
+        if not jpy_updated:
             try:
-                r_alt = await http.get("https://open.er-api.com/v6/latest/USD")
+                r_alt = await http.get("https://open.er-api.com/v6/latest/USD", follow_redirects=True)
                 if r_alt.status_code == 200:
                     rate = float(r_alt.json()["rates"]["JPY"])
                     if rate > 50:

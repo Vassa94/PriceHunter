@@ -500,9 +500,15 @@ class MercadoLibreARConnector(BaseConnector):
         def _tok_matches(tok: str, t_norm: str, t_compact: str) -> bool:
             cands = phonetic_groups.get(tok, (tok,))
             for c in cands:
-                c_comp = re.sub(r"[.\-/ ]", "", c)
-                if (c in t_norm) or (c_comp and c_comp in t_compact):
+                # Límite de palabra estricto: evita que "nu" matchee "nuevo"/"nuclear"/"megatronus"/"cygnus"
+                # o que "god" matchee "godzilla"
+                if re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", t_norm):
                     return True
+                # Solo usar versión compactada (sin guiones/puntos) para tokens compuestos largos (ej. shi-ve.a -> shivea)
+                if len(c) >= 5 and any(ch in c for ch in (".", "-", "/")):
+                    c_comp = re.sub(r"[.\-/ ]", "", c)
+                    if len(c_comp) >= 5 and c_comp in t_compact:
+                        return True
             return False
 
         scored: list[tuple[int, float, RawListing]] = []
@@ -545,12 +551,23 @@ class MercadoLibreARConnector(BaseConnector):
                 )
             )
 
-            # Excluir si el título pertenece explícitamente a otro grado distinto (incluye EG / FG / FM / SD)
+            # Excluir si el título pertenece explícitamente a otro grado distinto (incluye HGCC/HGUC/EG/FG/FM/SD/HiRM/figuras armadas)
             if grade in all_grades:
-                has_other_grade = any(og in title_words for og in other_grades) or (
-                    grade != "eg" and ("entry grade" in title_norm)
-                ) or (grade != "fg" and ("first grade" in title_norm)) or (
-                    grade != "fm" and ("full mechanics" in title_norm)
+                has_other_hg_subgrade = (grade != "hg") and any(
+                    re.match(r"^hg[a-z]{0,4}$", w) for w in title_words
+                )
+                has_other_grade = (
+                    any(og in title_words for og in other_grades)
+                    or has_other_hg_subgrade
+                    or (grade != "eg" and ("entry grade" in title_norm))
+                    or (grade != "fg" and ("first grade" in title_norm))
+                    or (grade != "fm" and ("full mechanics" in title_norm))
+                    or ("hi-resolution" in title_norm)
+                    or ("hirm" in title_words)
+                    or ("figure-rise" in title_norm)
+                    or ("robot damashii" in title_norm)
+                    or ("metal build" in title_norm)
+                    or ("gundam universe" in title_norm)
                 )
                 if has_other_grade and not has_grade:
                     continue

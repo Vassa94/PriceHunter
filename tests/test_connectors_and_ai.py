@@ -1320,6 +1320,72 @@ def test_market_index_merges_mg_epyon_ew_ver20_and_store_noise_tags(tmp_path: Pa
     assert row["best_ar"]["price_ars_base"] == 197900.0
 
 
+def test_audit_20261225_word_boundary_matching_hi_nu_eg_v_and_action_figure_filter(tmp_path: Path):
+    """Regresión auditoría: 'nu' no matchea 'NUEVO'/'Nuclear'/'Megatronus', 'god' no matchea 'Godzilla'/'Obelisk', Hi-Ν/Hi Nu/EG V RX-93 se unifican y figuras prearmadas se filtran."""
+    from pricehunter.connectors.ar_stores import MercadoLibreARConnector
+    from pricehunter.connectors.base import check_not_blocked
+    from pricehunter.db.database import utcnow_iso
+    from pricehunter.services.alert_engine import AlertEngine
+    from pricehunter.services.market_index import MarketIndexService, canonicalize_title, is_accessory_or_tool
+
+    # 1. Word boundary en match_catalog_for_kit: "nu" no absorbe NUEVO/Nuclear/Megatronus/Cygnus; "god" no absorbe Godzilla/Obelisk
+    kit_nu = {"name": "RG 1/144 RX-93 Nu Gundam", "grade": "RG", "required_keywords": ["nu", "gundam", "rg"]}
+    kit_god = {"name": "RG 1/144 God Gundam", "grade": "RG", "required_keywords": ["god gundam", "rg"]}
+    catalog = [
+        RawListing(external_id="turn_a", title="NUEVO 1/144 HGCC Turn A Gundam", url="https://x/1", price_original=68000, currency="ARS"),
+        RawListing(external_id="zeong", title="NUEVO 1/144 RG MSN-02 Zeong", url="https://x/2", price_original=280000, currency="ARS"),
+        RawListing(external_id="mega", title="Transformers Classic Class Megatronus Blokees Model Kit", url="https://x/3", price_original=71900, currency="ARS"),
+        RawListing(external_id="mnuc", title="Motor Nuclear BV-XH04 Tiefutu", url="https://x/4", price_original=138000, currency="ARS"),
+        RawListing(external_id="real_nu", title="BANDAI SPIRITS RG 1/144 ν (Nu) Gundam", url="https://x/5", price_original=3800, currency="JPY"),
+        RawListing(external_id="godz", title="Kotobukiya Evangelion Test Type-01 MECHA GODZILLA Ver.", url="https://x/6", price_original=175000, currency="ARS"),
+        RawListing(external_id="obelisk", title="Bandai Egyptian God- Obelisk The Tormentor Yu-gi-oh! Figure-rise Standard", url="https://x/7", price_original=344900, currency="ARS"),
+        RawListing(external_id="real_god", title="1/144 RG God Gundam", url="https://x/8", price_original=142000, currency="ARS"),
+    ]
+    assert [x.external_id for x in MercadoLibreARConnector.match_catalog_for_kit(catalog, kit_nu, query_ar="Nu Gundam RG")] == ["real_nu"]
+    assert [x.external_id for x in MercadoLibreARConnector.match_catalog_for_kit(catalog, kit_god, query_ar="God Gundam")] == ["real_god"]
+
+    # 2. Canonicalización: Hi-Ν / Hi Nu -> rg|hi-nu; EG V Gundam RX-93 -> eg|nu; Premium Bandai -> p-bandai; Chuchu’s == Chuchu's
+    assert canonicalize_title("RG 1/144 Hi-Nu Gundam")[0] == canonicalize_title("RG 1/144 Hi Nu Gundam Japon")[0] == canonicalize_title("RG 1/144 Version Hi-Ν Gundam")[0] == "rg|hi-nu"
+    assert canonicalize_title("EG 1/144 V Gundam RX-93")[0] == canonicalize_title("EG 1/144 Nu Gundam")[0] == "eg|nu"
+    assert canonicalize_title("HG 1/144 Chuchu’s Demi Trainer")[0] == canonicalize_title("HG 1/144 Chuchu's Demi Trainer")[0]
+    assert canonicalize_title("MG 1/100 Premium Bandai Gundam Epyon (Cross Contrast Colors)")[0] == canonicalize_title("MG 1/100 P-Bandai Gundam Epyon (Cross Contrast Colors)")[0]
+    assert canonicalize_title("SD 00 Gundam EX-Standard")[0] != canonicalize_title("SD EX-Standard Nu Gundam")[0]
+    assert "00" in canonicalize_title("SD 00 Gundam EX-Standard")[0]
+
+    # 3. Figuras prearmadas / accesorios descartados en is_accessory_or_tool
+    assert is_accessory_or_tool("OZ-13MS Gundam Epyon - Metal Robot Damashii") is True
+    assert is_accessory_or_tool("GUNDAM UNIVERSE RX-78GP01Fb") is True
+    assert is_accessory_or_tool("Banpresto Figura Gachiakuta Vibration Stars") is True
+    assert is_accessory_or_tool("1/144 RG God Gundam") is False
+
+    # 4. check_not_blocked no dispara falso positivo en tienda completa >50KB con script recaptcha
+    big_store_html = "<html><head><script>window.recaptcha=true;</script><script type='application/ld+json'>{}</script></head><body>" + ("product " * 10000) + "</body></html>"
+    check_not_blocked(big_store_html, 200)
+
+    # 5. Empate en 2 tiendas AR genera 1 sola alerta local_beats_import mencionando la segunda tienda
+    db = Database(tmp_path / "tie_alert.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        kit = dict(conn.execute("SELECT * FROM kits WHERE name LIKE '%Tallgeese%'").fetchone())
+        s_jp = int(conn.execute("SELECT id FROM stores WHERE slug='mandarake'").fetchone()["id"])
+        s_ar1 = int(conn.execute("SELECT id FROM stores WHERE slug='gunpla_ar'").fetchone()["id"])
+        s_ar2 = int(conn.execute("SELECT id FROM stores WHERE slug='gundamstore_ar'").fetchone()["id"])
+        conn.execute("UPDATE stores SET enabled=1 WHERE id IN (?, ?, ?)", (s_jp, s_ar1, s_ar2))
+        now = utcnow_iso()
+        for sid, eid, pr, land in [(s_jp, "j1", 3500, 120000), (s_ar1, "a1", 68000, 68000), (s_ar2, "a2", 68000, 68000)]:
+            cur = "JPY" if sid == s_jp else "ARS"
+            conn.execute(
+                """INSERT INTO listings (kit_id, store_id, external_id, url, title, price_original, currency, price_ars_base, price_ars_landed,
+                   is_valid_match, is_authentic_bandai, in_stock, is_active, first_seen_at, last_seen_at)
+                   VALUES (?, ?, ?, 'https://x', 'RG Tallgeese EW', ?, ?, ?, ?, 1, 1, 1, 1, ?, ?)""",
+                (kit["id"], sid, eid, pr, cur, pr if cur == "ARS" else 40000, land, now, now),
+            )
+    alerts = [a for a in AlertEngine(db).evaluate_kit(int(kit["id"])) if a["alert_type"] == "local_beats_import"]
+    assert len(alerts) == 1
+    assert "también al mismo precio en" in alerts[0]["summary"]
+
+
+
 
 
 

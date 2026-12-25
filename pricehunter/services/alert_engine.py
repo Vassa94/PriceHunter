@@ -145,7 +145,7 @@ class AlertEngine:
                     if alert:
                         created_alerts.append(alert)
 
-        # --- Regla 3: Conviene comprar LOCAL en Argentina vs importar — solo mejor precio local (o empate) ---
+        # --- Regla 3: Conviene comprar LOCAL en Argentina vs importar — solo 1 alerta por kit (mencionando empates) ---
         local_margin = float(rules.get("local_beats_import_margin_pct") or 10.0)
         if ar_items and best_jp_landed > 0:
             threshold = best_jp_landed * (1.0 + local_margin / 100.0)
@@ -153,32 +153,36 @@ class AlertEngine:
             if local_candidates:
                 local_candidates.sort(key=lambda x: x["price_ars_landed"])
                 best_local_price = local_candidates[0]["price_ars_landed"]
-                for item in [x for x in local_candidates if x["price_ars_landed"] <= best_local_price * 1.005]:
-                    ar_eff = item["price_ars_landed"]
-                    savings_pct = round((1.0 - ar_eff / best_jp_landed) * 100.0, 1)
-                    ship_note = (
-                        f" (incl. envío local {_fmt_ars(ar_eff - item['price_ars_base'])})"
-                        if ar_eff > item["price_ars_base"] + 1
-                        else ""
-                    )
-                    summary = (
-                        f"¡Conviene local! {item['store_name']} lo tiene a {_fmt_ars(ar_eff)}{ship_note} "
-                        f"frente al mejor importado puesto en AR ({_fmt_ars(best_jp_landed)}). "
-                        f"Sin espera de aduana ni riesgo de envío internacional."
-                    )
-                    alert = self._maybe_create_alert(
-                        kit=kit_d,
-                        item=item,
-                        alert_type="local_beats_import",
-                        severity="hot" if ar_eff <= best_jp_landed else "deal",
-                        title=f"🇦🇷 Conviene Local: {kit_d['name']} ({_fmt_ars(ar_eff)})",
-                        summary=summary,
-                        reference_ars=best_jp_landed,
-                        savings_pct=savings_pct,
-                        rules=rules,
-                    )
-                    if alert:
-                        created_alerts.append(alert)
+                tied = [x for x in local_candidates if x["price_ars_landed"] <= best_local_price * 1.005]
+                item = tied[0]
+                ar_eff = item["price_ars_landed"]
+                savings_pct = round((1.0 - ar_eff / best_jp_landed) * 100.0, 1)
+                ship_note = (
+                    f" (incl. envío local {_fmt_ars(ar_eff - item['price_ars_base'])})"
+                    if ar_eff > item["price_ars_base"] + 1
+                    else ""
+                )
+                extra_stores = list(dict.fromkeys(x["store_name"] for x in tied[1:] if x["store_name"] != item["store_name"]))
+                tie_note = f" (también al mismo precio en {', '.join(extra_stores[:2])})" if extra_stores else ""
+                summary = (
+                    f"¡Conviene local! {item['store_name']} lo tiene a {_fmt_ars(ar_eff)}{ship_note}{tie_note} "
+                    f"frente al mejor importado puesto en AR ({_fmt_ars(best_jp_landed)}). "
+                    f"Sin espera de aduana ni riesgo de envío internacional."
+                )
+                alert = self._maybe_create_alert(
+                    kit=kit_d,
+                    item=item,
+                    alert_type="local_beats_import",
+                    severity="hot" if ar_eff <= best_jp_landed else "deal",
+                    title=f"🇦🇷 Conviene Local: {kit_d['name']} ({_fmt_ars(ar_eff)})",
+                    summary=summary,
+                    reference_ars=best_jp_landed,
+                    savings_pct=savings_pct,
+                    rules=rules,
+                    dedup_key_override=f"local_beats_import:{kit_d['id']}",
+                )
+                if alert:
+                    created_alerts.append(alert)
 
         # --- Regla 4: Gran brecha JP Landed vs Mercado Argentino ---
         deal_ar_pct = float(rules.get("deal_vs_ar_discount_pct") or 35.0)
