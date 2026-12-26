@@ -693,15 +693,30 @@ class MarketIndexService:
         is_valid: bool,
     ) -> int:
         """Re-vincula en market_offers una publicación ambigua apenas Gemini descubre qué kit real es (fusiona duplicados)."""
+        from pricehunter.services.ai_classifier import detect_multipack
+
         with self.db.connect() as conn:
             st = conn.execute("SELECT id FROM stores WHERE slug = ?", (store_slug,)).fetchone()
             if not st:
                 return 0
             store_id = int(st["id"])
-            if not is_valid:
+            offer = conn.execute(
+                "SELECT id, title FROM market_offers WHERE store_id = ? AND external_id = ?",
+                (store_id, external_id),
+            ).fetchone()
+            if not offer:
+                return 0
+            raw_title = str(offer["title"] or "")
+            eff_valid = (
+                bool(is_valid)
+                and (not is_accessory_or_tool(identified_name))
+                and (not is_accessory_or_tool(raw_title))
+                and (not detect_multipack(raw_title))
+            )
+            if not eff_valid:
                 cur = conn.execute(
-                    "UPDATE market_offers SET is_valid = 0 WHERE store_id = ? AND external_id = ?",
-                    (store_id, external_id),
+                    "UPDATE market_offers SET is_valid = 0 WHERE id = ?",
+                    (int(offer["id"]),),
                 )
                 return cur.rowcount
             if not identified_name:
@@ -711,20 +726,15 @@ class MarketIndexService:
                 """
                 UPDATE market_offers
                 SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ?, is_valid = 1
-                WHERE store_id = ? AND external_id = ?
+                WHERE id = ?
                 """,
-                (ck, identified_name[:120], grade, scale, store_id, external_id),
+                (ck, identified_name[:120], grade, scale, int(offer["id"])),
             )
             if cur.rowcount > 0:
-                offer = conn.execute(
-                    "SELECT id FROM market_offers WHERE store_id = ? AND external_id = ?",
-                    (store_id, external_id),
-                ).fetchone()
-                if offer:
-                    conn.execute(
-                        "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
-                        (ck, int(offer["id"])),
-                    )
+                conn.execute(
+                    "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
+                    (ck, int(offer["id"])),
+                )
             return cur.rowcount
 
     def backfill_from_caches(self) -> dict[str, int]:

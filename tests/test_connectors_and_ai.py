@@ -1391,6 +1391,29 @@ def test_audit_20261225_word_boundary_matching_hi_nu_eg_v_and_action_figure_filt
     assert "00" in canonicalize_title("RG 1/144 00 Raiser")[0]
     assert "00" in canonicalize_title("SD 00 Gundam EX-Standard")[0]
 
+    # 7. Fin Funnel Effect Set no matchea RG Nu Gundam estándar, y relink_identity nunca reactiva HCM Pro como is_valid=1
+    from pricehunter.services.ai_classifier import heuristic_evaluate
+    eff_item = RawListing(
+        external_id="sol_eff",
+        title="Kidou Senshi Gundam: Char's Counterattack - RX-93 Nu Gundam - RG - 1/144 - Fin Funnel Effect Set (Bandai Spirits)",
+        url="https://solarisjapan.com/products/eff",
+        price_original=85.0,
+        currency="USD",
+    )
+    ev_eff = heuristic_evaluate(kit_nu, eff_item, "JP")
+    assert ev_eff.is_match is False
+
+    with db.connect() as conn:
+        sol_row = dict(conn.execute("SELECT * FROM stores WHERE slug = 'solaris_jp'").fetchone())
+    mkt_hcm = MarketIndexService(db)
+    mkt_hcm.ingest_store_items(
+        sol_row,
+        [RawListing(external_id="hcm1", title="RX-93 Nu Gundam - HCM Pro - 33-00 - 1/200 (Bandai)", url="https://solaris/hcm1", price_original=40.0, currency="USD")],
+    )
+    mkt_hcm.relink_identity("solaris_jp", "hcm1", identified_name="HCM Pro 1/200 RX-93 Nu Gundam", identified_grade="OTHER", is_valid=True)
+    with db.connect() as conn:
+        assert conn.execute("SELECT is_valid FROM market_offers WHERE external_id = 'hcm1'").fetchone()["is_valid"] == 0
+
 
 async def test_partial_catalog_block_marks_incomplete_and_preserves_prior_cache_items(tmp_path: Path):
     """Si fetch_catalog se bloquea en página 2, marca is_complete=False y fusiona con ítems previos sin borrar stock de páginas posteriores."""

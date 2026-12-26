@@ -363,12 +363,21 @@ class Database:
             conn.execute(
                 "DELETE FROM ai_cache WHERE model_used = 'heuristic' OR lower(reason) LIKE '%no existe%' OR (is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%'))"
             )
-            # 3) Desactivar bundles múltiples viejos ((x2), 2個セット) que quedaron activos antes del filtro
+            # 3) Desactivar bundles múltiples viejos ((x2), 2個セット) y sets de efectos/figuras HCM Pro que se hayan colado en kits estándar
             conn.execute(
                 """
                 UPDATE listings
                 SET is_valid_match = 0, ai_reason = 'Pack múltiple / lote — no es unidad individual'
                 WHERE is_valid_match = 1 AND (lower(title) LIKE '%(x2)%' OR title LIKE '%2個セット%')
+                """
+            )
+            conn.execute(
+                """
+                UPDATE listings
+                SET is_valid_match = 0, ai_reason = 'Variante/set de efectos o figura no-plamo — no es kit estándar'
+                WHERE is_valid_match = 1
+                  AND (lower(title) LIKE '%effect set%' OR lower(title) LIKE '%expansion parts%' OR lower(title) LIKE '%hcm pro%')
+                  AND kit_id IN (SELECT id FROM kits WHERE lower(name) NOT LIKE '%effect%' AND lower(name) NOT LIKE '%expansion%')
                 """
             )
             # 4) Corregir Kinderland AR si seguía con adapter 'tiendanube' (el sitio real corre sobre Shopify)
