@@ -171,9 +171,11 @@ def check_not_blocked(html: str, status_code: int) -> None:
         raise ConnectorBlockedError(f"HTTP {status_code} (posible rate-limit o protección anti-bot)")
     raw = html or ""
     snippet = raw[:6000].lower()
-    # Páginas de tienda completas (>50 KB con markup de productos/JSON-LD) a veces mencionan "recaptcha"/"captcha"
-    # en scripts de configuración del <head> sin ser un bloqueo real.
-    is_full_storefront = len(raw) > 50_000 and ("application/ld+json" in raw.lower() or "product" in snippet)
+    # Páginas reales de tienda (>120 KB, ej. Wix de 4 MB) suelen incluir "captcha"/"recaptcha" en flags JS del <head>.
+    # Un desafío CAPTCHA real siempre es una página liviana (<120 KB) o usa marcadores específicos (cf-challenge, validatecaptcha, etc.).
+    is_full_storefront = len(raw) > 120_000 or (
+        len(raw) > 50_000 and ("application/ld+json" in raw.lower() or "product" in snippet)
+    )
     for marker in ANTIBOT_MARKERS:
         if marker in snippet:
             if marker == "captcha" and is_full_storefront:

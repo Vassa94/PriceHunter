@@ -1358,9 +1358,11 @@ def test_audit_20261225_word_boundary_matching_hi_nu_eg_v_and_action_figure_filt
     assert is_accessory_or_tool("Banpresto Figura Gachiakuta Vibration Stars") is True
     assert is_accessory_or_tool("1/144 RG God Gundam") is False
 
-    # 4. check_not_blocked no dispara falso positivo en tienda completa >50KB con script recaptcha
+    # 4. check_not_blocked no dispara falso positivo en tienda completa (>120KB tipo Wix sin ld+json, o >50KB con ld+json)
     big_store_html = "<html><head><script>window.recaptcha=true;</script><script type='application/ld+json'>{}</script></head><body>" + ("product " * 10000) + "</body></html>"
     check_not_blocked(big_store_html, 200)
+    wix_4mb_style_html = "<html><head><script>const flags={captcha:true};</script></head><body>" + ("x" * 150000) + "</body></html>"
+    check_not_blocked(wix_4mb_style_html, 200)
 
     # 5. Empate en 2 tiendas AR genera 1 sola alerta local_beats_import mencionando la segunda tienda
     db = Database(tmp_path / "tie_alert.db")
