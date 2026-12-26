@@ -345,6 +345,20 @@ class ScanService:
                 connector.fetch_global_catalog(client, max_pages=max_pages),
                 timeout=75.0,
             )
+            # Si una tienda con catalog_url se cortó a mitad de paginación (bloqueo parcial/timeout),
+            # fusionar los ítems recién bajados con el caché previo para no perder páginas posteriores ni desactivar kits.
+            merged_items = list(items)
+            if mode == "catalog_url" and not is_complete and cached_items:
+                fresh_ids = {i.external_id for i in items}
+                preserved_tail = [ci for ci in cached_items if ci.external_id not in fresh_ids]
+                if preserved_tail:
+                    merged_items.extend(preserved_tail)
+                    logger.warning(
+                        "Catálogo [%s] parcial (%d nuevos): preservando %d ítems previos para evitar pérdida de stock",
+                        store["slug"],
+                        len(items),
+                        len(preserved_tail),
+                    )
             self._mark_store_status(s_id, "ok", "")
             self._save_store_catalog_cache(
                 s_id,
@@ -356,9 +370,9 @@ class ScanService:
                     "pages": pages,
                     "is_complete": bool(is_complete),
                     "blocked_until": "",
-                    "items_count": len(items),
-                    "in_stock_count": sum(1 for i in items if i.in_stock),
-                    "items": [i.model_dump() for i in items],
+                    "items_count": len(merged_items),
+                    "in_stock_count": sum(1 for i in merged_items if i.in_stock),
+                    "items": [i.model_dump() for i in merged_items],
                 },
             )
             self.market_index.ingest_store_items(store, items, is_complete_catalog=bool(is_complete))
@@ -366,12 +380,12 @@ class ScanService:
                 "Catálogo global [%s] (%s): refrescado OK (%d productos, %d en stock, %d reqs, completo=%s)",
                 store["slug"],
                 mode,
-                len(items),
-                sum(1 for i in items if i.in_stock),
+                len(merged_items),
+                sum(1 for i in merged_items if i.in_stock),
                 pages,
                 is_complete,
             )
-            return items, None, False, pages
+            return merged_items, None, False, pages
         except ConnectorBlockedError as exc:
             self._mark_store_status(s_id, "blocked", str(exc))
             cooldown_until = (now_dt + timedelta(hours=2)).isoformat()

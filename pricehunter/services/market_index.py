@@ -410,6 +410,12 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
     if grade in ("MG", "RG", "PG") and "ew" in kept and "wing" not in kept and any(s in kept for s in _EW_ONLY_SUITS):
         kept = [t for t in kept if t != "ew"]
 
+    # En Gundam 00, "00" a veces aparece como nombre de serie junto a otro MS distinto (ej. "RG Exia Gundam 00").
+    # Conservar "00" cuando es el propio 00 Gundam / 00 Raiser / 00 Qan[T] / 00 Diver / 00 Sky / SD 00 EX-Standard.
+    _00_OWN_TOKENS = {"raiser", "qan", "qant", "seven", "sword", "xn", "sky", "diver", "command", "ex-standard"}
+    if "00" in kept and len(kept) >= 2 and not any(t in _00_OWN_TOKENS for t in kept):
+        kept = [t for t in kept if t != "00"]
+
     # Orden alfabético estable: "RG Gundam Epyon" == "Epyon RG 1/144 Bandai" -> "rg|epyon"
     sorted_tokens = sorted(kept)[:6]
     key = f"{grade.lower()}|{'|'.join(sorted_tokens)}"

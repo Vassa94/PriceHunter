@@ -273,7 +273,8 @@ class BaseConnector(ABC):
         cat_url = self.get_catalog_url()
         if cat_url:
             items, pages = await self.fetch_catalog(client, catalog_url=cat_url, max_pages=max_pages)
-            return items, pages, "catalog_url", True
+            is_complete = not bool(getattr(self, "_last_catalog_partial", False))
+            return items, pages, "catalog_url", is_complete
 
         queries = self.get_sweep_queries()
         combined: list[RawListing] = []
@@ -428,6 +429,7 @@ class BaseConnector(ABC):
         if not base_cat or not hasattr(self, "parse_html"):
             return [], 0
 
+        self._last_catalog_partial = False
         path_style = bool(self.uses_path_pagination or self._is_path_paginated_url(base_cat))
         combined: list[RawListing] = []
         seen: set[str] = set()
@@ -449,11 +451,33 @@ class BaseConnector(ABC):
                 html = await self.fetch_text(client, next_url)
             except ConnectorBlockedError as exc:
                 if page > 1 and combined:
-                    logger.warning("[%s] Bloqueo parcial en página %d tras %d ítems: %s", self.slug, page, len(combined), exc)
-                    break
-                raise
+                    # Reintentar 1 vez tras una pausa breve (limita falsos cortes por burst rate-limit en Wix)
+                    if self.rate_limit_delay > 0:
+                        await asyncio.sleep(3.0)
+                    try:
+                        html = await self.fetch_text(client, next_url)
+                    except ConnectorBlockedError:
+                        self._last_catalog_partial = True
+                        logger.warning(
+                            "[%s] Bloqueo parcial en página %d tras %d ítems (se marca catálogo incompleto): %s",
+                            self.slug,
+                            page,
+                            len(combined),
+                            exc,
+                        )
+                        break
+                else:
+                    raise
             except httpx.HTTPStatusError as exc:
                 if page > 1 and exc.response is not None and exc.response.status_code == 404:
+                    break
+                if page > 1 and combined:
+                    self._last_catalog_partial = True
+                    break
+                raise
+            except httpx.TimeoutException:
+                if page > 1 and combined:
+                    self._last_catalog_partial = True
                     break
                 raise
             pages_fetched += 1

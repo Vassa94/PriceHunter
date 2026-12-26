@@ -1384,6 +1384,84 @@ def test_audit_20261225_word_boundary_matching_hi_nu_eg_v_and_action_figure_filt
     assert len(alerts) == 1
     assert "también al mismo precio en" in alerts[0]["summary"]
 
+    # 6. "00" como serie junto a Exia se unifica en rg|exia, mientras "00 Raiser" y "SD 00 EX-Standard" conservan "00"
+    assert canonicalize_title("RG 1/144 Exia Gundam 00")[0] == canonicalize_title("RG 1/144 Gundam Exia")[0] == "rg|exia"
+    assert "00" in canonicalize_title("RG 1/144 00 Raiser")[0]
+    assert "00" in canonicalize_title("SD 00 Gundam EX-Standard")[0]
+
+
+async def test_partial_catalog_block_marks_incomplete_and_preserves_prior_cache_items(tmp_path: Path):
+    """Si fetch_catalog se bloquea en página 2, marca is_complete=False y fusiona con ítems previos sin borrar stock de páginas posteriores."""
+    import httpx
+    import respx
+    from pricehunter.services.scanner import ScanService
+
+    db = Database(tmp_path / "partial_cat.db")
+    seed_initial_data(db)
+    scanner = ScanService(db)
+    with db.connect() as conn:
+        st = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gundamstore_ar'").fetchone())
+        st_id = int(st["id"])
+        cfg = json.dumps({"catalog_url": "https://www.gundamstoreargentina.com/disponibles?sort=price_ascending", "catalog_max_pages": 4, "catalog_cache_hours": 1})
+        conn.execute("UPDATE stores SET config_json = ?, enabled = 1 WHERE id = ?", (cfg, st_id))
+        st["config_json"] = cfg
+
+    # Guardar caché previo con 2 productos (pág 1 y pág 2)
+    scanner._save_store_catalog_cache(
+        st_id,
+        {
+            "fetched_at": "2020-01-01T00:00:00+00:00",
+            "mode": "catalog_url",
+            "catalog_url": "https://www.gundamstoreargentina.com/disponibles?sort=price_ascending",
+            "queries": [],
+            "pages": 2,
+            "is_complete": True,
+            "blocked_until": "",
+            "items_count": 2,
+            "in_stock_count": 2,
+            "items": [
+                RawListing(external_id="p1_item", title="1/144 HG Aerial", url="https://www.gundamstoreargentina.com/p/aerial", price_original=70000, currency="ARS").model_dump(),
+                RawListing(external_id="p2_vidar", title="1/100 MG Gundam Vidar", url="https://www.gundamstoreargentina.com/p/vidar", price_original=250000, currency="ARS").model_dump(),
+            ],
+        },
+    )
+
+    page1_html = """
+    <html><head>
+      <link rel="next" href="https://www.gundamstoreargentina.com/disponibles?page=2" />
+      <script type="application/ld+json">
+      {"@type":"ItemList","itemListElement":[{"@type":"ListItem","item":{"@type":"Product","name":"1/144 HG Aerial","url":"https://www.gundamstoreargentina.com/p/aerial","offers":{"price":"69000","priceCurrency":"ARS","availability":"InStock"}}}]}
+      </script>
+    </head><body></body></html>
+    """
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get("https://www.gundamstoreargentina.com/disponibles?sort=price_ascending").mock(
+            return_value=httpx.Response(200, text=page1_html)
+        )
+        mock.get("https://www.gundamstoreargentina.com/disponibles?page=2&sort=price_ascending").mock(
+            return_value=httpx.Response(403, text="blocked")
+        )
+        async with httpx.AsyncClient() as client:
+            # Acelerar test evitando sleep de 3s
+            from pricehunter.connectors.base import BaseConnector
+            orig_delay = BaseConnector.rate_limit_delay
+            BaseConnector.rate_limit_delay = 0.0
+            try:
+                items, err, from_cache, pages = await scanner.get_or_refresh_store_catalog(client, st, "JPFans", force_refresh=True)
+            finally:
+                BaseConnector.rate_limit_delay = orig_delay
+
+    assert err is None
+    assert from_cache is False
+    assert pages == 1
+    meta = scanner._load_store_catalog_cache(st_id)
+    assert meta["is_complete"] is False
+    titles = {i.title for i in items}
+    # Conservó MG Vidar de la página 2 previa y actualizó HG Aerial de la página 1
+    assert "1/100 MG Gundam Vidar" in titles
+    assert "1/144 HG Aerial" in titles
+
+
 
 
 
