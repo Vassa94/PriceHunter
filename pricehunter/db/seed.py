@@ -219,6 +219,90 @@ INITIAL_STORES: list[dict] = [
         "official_sellers_only": 1,
         "enabled": 1,
     },
+    # --- Tiendas verificadas 2026-12-26 (JP + AR) ---
+    {
+        "slug": "amiami",
+        "name": "AmiAmi Japan (Nuevo y Pre-owned · Directo)",
+        "region": "JP",
+        "currency": "JPY",
+        "adapter": "amiami",
+        "base_url": "https://www.amiami.com",
+        "search_url_template": "https://www.amiami.com/eng/search/list/?s_keywords={query}",
+        "trust_level": "official",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 1,
+        "config_json": {"global_sweep": True, "catalog_cache_hours": 6},
+        "enabled": 1,
+    },
+    {
+        "slug": "plaza_japan",
+        "name": "Plaza Japan (Directo · Osaka)",
+        "region": "JP",
+        "currency": "JPY",
+        "adapter": "plaza_japan",
+        "base_url": "https://www.plazajapan.com",
+        "search_url_template": "https://www.plazajapan.com/search.php?search_query={query}",
+        "trust_level": "official",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 1,
+        "config_json": {"global_sweep": True, "catalog_cache_hours": 6},
+        "enabled": 1,
+    },
+    {
+        "slug": "hobbiesmoron_ar",
+        "name": "Hobbies Morón (AR)",
+        "region": "AR",
+        "currency": "ARS",
+        "adapter": "tiendanube",
+        "base_url": "https://www.hobbiesmoron.com.ar",
+        "search_url_template": "https://www.hobbiesmoron.com.ar/search/?q={query}",
+        "trust_level": "specialized",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 1,
+        "config_json": {
+            "global_sweep": True,
+            "sweep_queries": ["gundam", "bandai"],
+            "catalog_cache_hours": 6,
+        },
+        "enabled": 1,
+    },
+    {
+        "slug": "shibuya_ar",
+        "name": "Shibuya Comic Store (AR)",
+        "region": "AR",
+        "currency": "ARS",
+        "adapter": "tiendanube",
+        "base_url": "https://www.shibuyacomicstore.com.ar",
+        "search_url_template": "https://www.shibuyacomicstore.com.ar/search/?q={query}",
+        "trust_level": "specialized",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 1,
+        "config_json": {
+            "global_sweep": True,
+            "sweep_queries": ["gundam", "model kit"],
+            "catalog_cache_hours": 6,
+        },
+        "enabled": 1,
+    },
+    {
+        "slug": "geekon_ar",
+        "name": "GeekOn! / Surex (AR · Oficial Bandai)",
+        "region": "AR",
+        "currency": "ARS",
+        "adapter": "woocommerce",
+        "base_url": "https://geekon.com.ar",
+        "search_url_template": "https://geekon.com.ar/?s={query}&post_type=product",
+        "trust_level": "official",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 1,
+        "config_json": {
+            "catalog_url": "https://geekon.com.ar/marca/bandai/bandai-hobby/",
+            "catalog_max_pages": 4,
+            "catalog_cache_hours": 6,
+            "global_sweep": True,
+        },
+        "enabled": 1,
+    },
 ]
 
 INITIAL_KITS: list[dict] = [
@@ -359,6 +443,46 @@ def seed_initial_data(db: Database) -> dict[str, int]:
                 )
                 if cur.rowcount:
                     stores_added += 1
+        else:
+            # Migración única idempotente para bases existentes: agrega las 5 tiendas nuevas verificadas
+            # (AmiAmi, Plaza Japan, Hobbies Morón, Shibuya, GeekOn!) UNA sola vez sin restaurar tiendas borradas previas.
+            mig_key = "migration_stores_20261226_v1"
+            done = conn.execute("SELECT 1 FROM app_settings WHERE key = ?", (mig_key,)).fetchone()
+            if not done:
+                new_slugs = {"amiami", "plaza_japan", "hobbiesmoron_ar", "shibuya_ar", "geekon_ar"}
+                for s in INITIAL_STORES:
+                    if s["slug"] not in new_slugs:
+                        continue
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO stores (
+                            slug, name, region, currency, adapter, base_url, search_url_template,
+                            trust_level, supports_free_shipping, official_sellers_only,
+                            config_json, enabled, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            s["slug"],
+                            s["name"],
+                            s["region"],
+                            s["currency"],
+                            s["adapter"],
+                            s["base_url"],
+                            s["search_url_template"],
+                            s["trust_level"],
+                            s["supports_free_shipping"],
+                            s["official_sellers_only"],
+                            json.dumps(s.get("config_json", {}), ensure_ascii=False),
+                            s["enabled"],
+                            now,
+                        ),
+                    )
+                    if cur.rowcount:
+                        stores_added += 1
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (mig_key, json.dumps({"done": True}), now),
+                )
 
         existing_kits = conn.execute("SELECT COUNT(*) FROM kits").fetchone()[0]
         if existing_kits == 0:

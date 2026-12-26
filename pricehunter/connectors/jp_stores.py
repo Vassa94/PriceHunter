@@ -1,9 +1,11 @@
-"""Conectores para tiendas japonesas: Suruga-ya JP/EN, Mercari JP, JDirectItems, Mandarake, Amazon JP y HLJ."""
+"""Conectores para tiendas japonesas: Suruga-ya JP/EN, Mercari JP, JDirectItems, Mandarake, Amazon JP, HLJ, AmiAmi y Plaza Japan."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
@@ -11,6 +13,7 @@ from bs4 import BeautifulSoup
 
 from pricehunter.connectors.base import (
     BaseConnector,
+    ConnectorBlockedError,
     build_proxy_url,
     detect_condition_hint,
     detect_jp_seller_type,
@@ -580,6 +583,178 @@ class HLJConnector(BaseConnector):
                     price_original=price,
                     currency="JPY",
                     seller_name="HobbyLink Japan (HLJ)",
+                    seller_type="official_shop",
+                    condition_hint="new_unbuilt",
+                    in_stock=in_stock,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class AmiAmiConnector(BaseConnector):
+    """Conector oficial para AmiAmi (API JSON pública, nuevos + pre-owned sin abrir, envío directo desde Japón)."""
+
+    rate_limit_delay = 0.8
+    DEFAULT_SWEEP_QUERIES = ("HG 1/144 Gundam", "RG 1/144 Gundam", "MG 1/100 Gundam")
+    default_sweep_max_results = 50
+    default_cache_hours = 6.0
+
+    async def search(
+        self,
+        client: httpx.AsyncClient,
+        query: str,
+        max_results: int = 12,
+    ) -> list[RawListing]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        await asyncio.sleep(self.rate_limit_delay)
+        pagemax = max(12, min(int(max_results or 20), 50))
+        params: dict[str, Any] = {
+            "pagemax": pagemax,
+            "pagecnt": 1,
+            "lang": "eng",
+            "s_keywords": q,
+        }
+        # En búsquedas de texto amplias filtrar solo disponibles (nuevos + pre-owned); por JAN traer todo y evaluar flags
+        if not (q.isdigit() and len(q) == 13):
+            params["s_st_list_newitem_available"] = 1
+            params["s_st_condition_flg"] = 1
+        resp = await client.get(
+            "https://api.amiami.com/api/v1.0/items",
+            params=params,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "X-User-Key": "amiami_dev",
+                "Accept": "application/json",
+            },
+            timeout=self.timeout_seconds,
+        )
+        if resp.status_code in (403, 429, 503):
+            raise ConnectorBlockedError(f"HTTP {resp.status_code} en AmiAmi API")
+        resp.raise_for_status()
+        data = resp.json()
+        return self.parse_api_items(data, max_results=max_results)
+
+    def parse_api_items(self, data: dict[str, Any], max_results: int = 50) -> list[RawListing]:
+        items = data.get("items") or []
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            gcode = str(it.get("gcode") or "").strip()
+            title = str(it.get("gname") or "").strip()
+            if not gcode or not title or gcode in seen:
+                continue
+            seen.add(gcode)
+            raw_price = it.get("min_price") or it.get("c_price_taxed") or 0
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError):
+                price = 0.0
+            if price < 100:
+                continue
+            in_stock = bool(it.get("instock_flg")) and not bool(it.get("order_closed_flg"))
+            if bool(it.get("is_closed")):
+                in_stock = False
+            is_preowned = bool(it.get("condition_flg"))
+            thumb = str(it.get("thumb_url") or "").strip()
+            img_url = f"https://img.amiami.com{thumb}" if thumb.startswith("/") else thumb
+            item_url = f"https://www.amiami.com/eng/detail/?gcode={gcode}"
+            results.append(
+                RawListing(
+                    external_id=gcode,
+                    title=title,
+                    url=item_url,
+                    proxy_url=item_url,
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="AmiAmi (Pre-owned)" if is_preowned else "AmiAmi (Nuevo)",
+                    seller_type="official_shop",
+                    condition_hint="opened_unbuilt" if is_preowned else "new_unbuilt",
+                    in_stock=in_stock,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class PlazaJapanConnector(BaseConnector):
+    """Conector para Plaza Japan (BigCommerce SSR en Osaka, precios en JPY, JAN en URL y envío directo)."""
+
+    rate_limit_delay = 0.9
+    DEFAULT_SWEEP_QUERIES = ("HG 1/144 Gundam", "RG 1/144 Gundam", "MG 1/100 Gundam")
+    default_sweep_max_results = 48
+    default_cache_hours = 6.0
+
+    async def search(
+        self,
+        client: httpx.AsyncClient,
+        query: str,
+        max_results: int = 12,
+    ) -> list[RawListing]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        url = f"{self.base_url}/search.php?search_query={quote_plus(q)}"
+        html = await self.fetch_text(client, url)
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 48) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        for card in soup.select("li.product article.card, .productGrid article.card"):
+            link_el = card.select_one(".card-title a[href], h4.card-title a[href], h3.card-title a[href]")
+            if not link_el:
+                continue
+            title = link_el.get_text(" ", strip=True)
+            raw_href = str(link_el.get("href") or "").strip()
+            # Quitar parámetros efímeros (?searchuuid=...) para mantener URL y external_id estables (conserva el JAN en ruta)
+            clean_href = self.resolve_url(raw_href.split("?")[0])
+            prod_id = str(card.get("data-product-id") or "").strip()
+            ext_id = prod_id or make_external_id(self.slug, clean_href, title)
+            if not title or ext_id in seen:
+                continue
+            price_el = card.select_one("[data-product-price-without-tax], .price--withoutTax, .price")
+            price = parse_jpy_price(price_el.get_text(" ", strip=True) if price_el else "")
+            if not price or price < 100:
+                continue
+            seen.add(ext_id)
+            btns_low = " ".join(
+                el.get_text(" ", strip=True).lower()
+                for el in card.select("a.button, button, .card-figcaption-button, .sale-flag-sash, .out-of-stock, .sold-out")
+            )
+            in_stock = (
+                ("add to cart" in btns_low or "buy now" in btns_low)
+                and ("out of stock" not in btns_low)
+                and ("sold out" not in btns_low)
+                and ("pre-order" not in btns_low)
+            )
+            img_el = card.select_one("img")
+            img_url = ""
+            if img_el:
+                src = str(img_el.get("data-src") or img_el.get("src") or "").strip()
+                if src and not src.endswith("loading.svg"):
+                    img_url = "https:" + src if src.startswith("//") else self.resolve_url(src)
+            results.append(
+                RawListing(
+                    external_id=ext_id,
+                    title=title,
+                    url=clean_href,
+                    proxy_url=clean_href,
+                    price_original=price,
+                    currency="JPY",
+                    seller_name="Plaza Japan",
                     seller_type="official_shop",
                     condition_hint="new_unbuilt",
                     in_stock=in_stock,

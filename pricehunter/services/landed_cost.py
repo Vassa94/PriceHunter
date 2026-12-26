@@ -8,7 +8,7 @@ from typing import Any
 
 from pricehunter.services.fx import get_effective_fx
 
-DIRECT_SHIP_ADAPTERS = {"hlj", "mandarake", "amazon_jp", "surugaya_en", "shopify"}
+DIRECT_SHIP_ADAPTERS = {"hlj", "mandarake", "amazon_jp", "surugaya_en", "shopify", "amiami", "plaza_japan"}
 
 
 @dataclass

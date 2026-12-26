@@ -14,10 +14,12 @@ from pricehunter.connectors.ar_stores import (
 from pricehunter.connectors.base import BaseConnector
 from pricehunter.connectors.jp_stores import (
     AmazonJPConnector,
+    AmiAmiConnector,
     HLJConnector,
     JDirectShoppingConnector,
     MandarakeConnector,
     MercariJPConnector,
+    PlazaJapanConnector,
     SurugayaENConnector,
     SurugayaJPConnector,
 )
@@ -30,6 +32,8 @@ ADAPTER_MAP: dict[str, type[BaseConnector]] = {
     "mandarake": MandarakeConnector,
     "amazon_jp": AmazonJPConnector,
     "hlj": HLJConnector,
+    "amiami": AmiAmiConnector,
+    "plaza_japan": PlazaJapanConnector,
     "mercadolibre_ar": MercadoLibreARConnector,
     "tiendanube": TiendanubeConnector,
     "woocommerce": WooCommerceConnector,
@@ -43,6 +47,8 @@ AVAILABLE_ADAPTERS = [
     {"id": "shopify", "label": "Shopify (AR)", "region": "AR"},
     {"id": "generic_jsonld", "label": "Web genérica / Wix (JSON-LD)", "region": "AR"},
     {"id": "mercadolibre_ar", "label": "Mercado Libre Argentina", "region": "AR"},
+    {"id": "amiami", "label": "AmiAmi Japan (API oficial · Nuevo + Pre-owned)", "region": "JP"},
+    {"id": "plaza_japan", "label": "Plaza Japan (Directo · Osaka)", "region": "JP"},
     {"id": "surugaya_jp", "label": "Suruga-ya Japón", "region": "JP"},
     {"id": "surugaya_en", "label": "Suruga-ya Internacional (EN)", "region": "JP"},
     {"id": "mercari_jp", "label": "Mercari Japan (Shops + Particulares)", "region": "JP"},

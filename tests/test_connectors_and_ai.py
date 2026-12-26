@@ -1487,6 +1487,100 @@ async def test_partial_catalog_block_marks_incomplete_and_preserves_prior_cache_
     assert "1/144 HG Aerial" in titles
 
 
+def test_amiami_plaza_japan_connectors_and_oneshot_store_migration(tmp_path: Path):
+    """Valida AmiAmi API JSON, Plaza Japan BigCommerce HTML (stock vs OOS/Pre-Order + JAN URL), envío directo 0% proxy y migración única."""
+    from pricehunter.connectors.jp_stores import AmiAmiConnector, PlazaJapanConnector
+    from pricehunter.services.landed_cost import DIRECT_SHIP_ADAPTERS
+
+    assert "amiami" in DIRECT_SHIP_ADAPTERS
+    assert "plaza_japan" in DIRECT_SHIP_ADAPTERS
+
+    # 1. AmiAmi JSON parsing: distingue pre-owned vs nuevo y stock vs order_closed
+    aa = AmiAmiConnector({"slug": "amiami", "name": "AmiAmi", "region": "JP", "currency": "JPY", "base_url": "https://www.amiami.com", "config_json": "{}"})
+    aa_items = aa.parse_api_items(
+        {
+            "items": [
+                {
+                    "gcode": "TOY-GDM-6010-R",
+                    "gname": "HG 1/144 Darilbalde Plastic Model",
+                    "min_price": 1480,
+                    "c_price_taxed": 2090,
+                    "instock_flg": 1,
+                    "order_closed_flg": 0,
+                    "condition_flg": 1,
+                    "thumb_url": "/images/product/thumb/223/TOY-GDM-6010.jpg",
+                },
+                {
+                    "gcode": "TOY-GDM-9999",
+                    "gname": "RG 1/144 Closed Preorder Kit",
+                    "min_price": 4500,
+                    "c_price_taxed": 4500,
+                    "instock_flg": 1,
+                    "order_closed_flg": 1,
+                    "condition_flg": 0,
+                    "thumb_url": "/images/product/thumb/999.jpg",
+                },
+            ]
+        }
+    )
+    assert len(aa_items) == 2
+    assert aa_items[0].external_id == "TOY-GDM-6010-R"
+    assert aa_items[0].price_original == 1480.0
+    assert aa_items[0].in_stock is True
+    assert aa_items[0].condition_hint == "opened_unbuilt"
+    assert aa_items[0].url == "https://www.amiami.com/eng/detail/?gcode=TOY-GDM-6010-R"
+    assert aa_items[1].in_stock is False
+
+    # 2. Plaza Japan BigCommerce HTML: limpia ?searchuuid=, conserva JAN en URL y distingue Add to Cart vs Out of stock / Pre-Order
+    pj = PlazaJapanConnector({"slug": "plaza_japan", "name": "Plaza Japan", "region": "JP", "currency": "JPY", "base_url": "https://www.plazajapan.com", "config_json": "{}"})
+    pj_html = """
+    <ul class="productGrid">
+      <li class="product">
+        <article class="card" data-product-id="118530">
+          <h4 class="card-title"><a href="https://www.plazajapan.com/4573102633552/?searchuuid=abc">Bandai HG 1/144 Darilbalde Plastic Model</a></h4>
+          <span class="price price--withoutTax">JPY1,750</span>
+          <a class="button">Add to Cart</a>
+          <img data-src="https://cdn.example/daril.jpg" src="loading.svg" />
+        </article>
+      </li>
+      <li class="product">
+        <article class="card" data-product-id="999999">
+          <h4 class="card-title"><a href="https://www.plazajapan.com/4573102999999/?searchuuid=abc">Bandai RG Unicorn Out</a></h4>
+          <span class="price price--withoutTax">JPY4,500</span>
+          <a class="button">Out of stock</a>
+        </article>
+      </li>
+    </ul>
+    """
+    pj_items = pj.parse_html(pj_html)
+    assert len(pj_items) == 2
+    assert pj_items[0].url == "https://www.plazajapan.com/4573102633552/"
+    assert pj_items[0].price_original == 1750.0
+    assert pj_items[0].in_stock is True
+    assert pj_items[0].image_url == "https://cdn.example/daril.jpg"
+    assert pj_items[1].in_stock is False
+
+    # 3. Migración única en seed_initial_data: agrega las 5 nuevas tiendas 1 sola vez en BD existente y respeta borrados posteriores
+    db = Database(tmp_path / "mig_stores.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        # Simular BD previa (antes de la migración) eliminando las 5 nuevas y el flag, más una vieja borrada por el usuario
+        conn.execute("DELETE FROM stores WHERE slug IN ('amiami', 'plaza_japan', 'hobbiesmoron_ar', 'shibuya_ar', 'geekon_ar', 'yokaianime_ar')")
+        conn.execute("DELETE FROM app_settings WHERE key = 'migration_stores_20261226_v1'")
+    res1 = seed_initial_data(db)
+    assert res1["stores_added"] == 5
+    with db.connect() as conn:
+        slugs = {r["slug"] for r in conn.execute("SELECT slug FROM stores").fetchall()}
+        assert {"amiami", "plaza_japan", "hobbiesmoron_ar", "shibuya_ar", "geekon_ar"}.issubset(slugs)
+        # Si luego el usuario borra geekon_ar, una segunda ejecución de seed_initial_data NO debe restaurarla
+        conn.execute("DELETE FROM stores WHERE slug = 'geekon_ar'")
+    res2 = seed_initial_data(db)
+    assert res2["stores_added"] == 0
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM stores WHERE slug = 'geekon_ar'").fetchone()[0] == 0
+
+
+
 
 
 

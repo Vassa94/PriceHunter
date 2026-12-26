@@ -540,7 +540,7 @@ class ScanService:
             }
 
             sem = asyncio.Semaphore(3)
-            english_jp_adapters = {"hlj", "surugaya_en", "amazon_jp", "shopify"}
+            english_jp_adapters = {"hlj", "surugaya_en", "amazon_jp", "shopify", "amiami", "plaza_japan"}
 
             async def _fetch_store(
                 client: httpx.AsyncClient,
@@ -555,7 +555,7 @@ class ScanService:
                 jan_clean = "".join(ch for ch in str(jan_code or "") if ch.isdigit())
                 use_jan_first = (
                     len(jan_clean) == 13
-                    and store["adapter"] in ("surugaya_jp", "surugaya_en", "jdirect_shopping")
+                    and store["adapter"] in ("surugaya_jp", "surugaya_en", "jdirect_shopping", "amiami", "plaza_japan")
                 )
                 eff_query = jan_clean if use_jan_first else query
                 async with sem:
@@ -1033,7 +1033,7 @@ class ScanService:
         # 1. Armar las mejores queries por plataforma (JP / EN / AR) en 1 sola llamada cacheada
         plan, plan_source = await classifier.optimize_search_queries_async(q)
         effective_box = box_tier or plan.box_tier
-        english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify"}
+        english_jp_adapters = {"hlj", "surugaya_en", "mandarake", "amazon_jp", "shopify", "amiami", "plaza_japan"}
         sem = asyncio.Semaphore(4)
 
         cached_ml = self._load_ml_sweep_cache()
