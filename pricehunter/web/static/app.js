@@ -10,6 +10,98 @@ let storesActiveChip = "all";
 let cachedSettings = null;
 let cachedRuns = [];
 let showAllRunsMobile = false;
+let cachedHistoryContext = null;
+
+// --- Table Sorting ---
+const tableSortState = {
+  radar: { key: "verdict", dir: "asc" },
+  watchlist: { key: null, dir: "asc" },
+  market: { key: null, dir: "asc" },
+  runs: { key: "id", dir: "desc" },
+  history: { key: "landed", dir: "asc" },
+};
+
+const BOX_TIER_ORDER = { small: 1, medium: 2, large: 3, xl: 4 };
+const GRADE_ORDER = { EG: 1, SD: 2, HG: 3, RG: 4, FM: 5, MG: 6, PG: 7, "30MM": 8, OTHER: 9 };
+const RADAR_VERDICT_ORDER = {
+  local_conviene: 0,
+  importar_jp: 1,
+  solo_ar: 2,
+  solo_jp: 3,
+  sin_stock: 4,
+};
+
+function isEmptySortVal(v) {
+  return v === null || v === undefined || v === "" || (typeof v === "number" && Number.isNaN(v));
+}
+
+function compareSortVals(a, b, dir) {
+  const aEmpty = isEmptySortVal(a);
+  const bEmpty = isEmptySortVal(b);
+  if (aEmpty && bEmpty) return 0;
+  if (aEmpty) return 1; // null/empty always at bottom
+  if (bEmpty) return -1;
+  const mult = dir === "desc" ? -1 : 1;
+  if (typeof a === "number" && typeof b === "number") {
+    return (a - b) * mult;
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return ((a ? 1 : 0) - (b ? 1 : 0)) * mult;
+  }
+  return String(a).localeCompare(String(b), "es", { sensitivity: "base", numeric: true }) * mult;
+}
+
+function sortArrayBy(items, dir, getValue, tieBreaker) {
+  return [...items].sort((a, b) => {
+    const cmp = compareSortVals(getValue(a), getValue(b), dir);
+    if (cmp !== 0) return cmp;
+    return tieBreaker ? tieBreaker(a, b) : 0;
+  });
+}
+
+function syncSortHeaders(tableName) {
+  const st = tableSortState[tableName];
+  if (!st) return;
+  document.querySelectorAll(`th.sortable[data-sort-table="${tableName}"]`).forEach((th) => {
+    const active = st.key && th.dataset.sortKey === st.key;
+    th.classList.toggle("sort-asc", Boolean(active && st.dir === "asc"));
+    th.classList.toggle("sort-desc", Boolean(active && st.dir === "desc"));
+    th.setAttribute("aria-sort", active ? (st.dir === "asc" ? "ascending" : "descending") : "none");
+  });
+}
+
+function triggerTableSort(tableName, key, defaultDir) {
+  const st = tableSortState[tableName];
+  if (!st) return;
+  if (st.key === key) {
+    st.dir = st.dir === "asc" ? "desc" : "asc";
+  } else {
+    st.key = key;
+    st.dir = defaultDir || "asc";
+  }
+  syncSortHeaders(tableName);
+  if (tableName === "radar") renderRadarRows();
+  else if (tableName === "watchlist") renderWatchlistViews();
+  else if (tableName === "market") renderMarketRows();
+  else if (tableName === "runs") renderRunsViews();
+  else if (tableName === "history") renderHistoryListingsTable();
+}
+
+function initSortableTables() {
+  document.querySelectorAll("th.sortable[data-sort-table]").forEach((th) => {
+    const activate = () => {
+      triggerTableSort(th.dataset.sortTable, th.dataset.sortKey, th.dataset.sortDefault || "asc");
+    };
+    th.addEventListener("click", activate);
+    th.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        activate();
+      }
+    });
+  });
+  Object.keys(tableSortState).forEach(syncSortHeaders);
+}
 
 const fmtARS = (n) => (n == null ? "—" : "$" + Math.round(n).toLocaleString("es-AR") + " ARS");
 const fmtARSCompact = (n) => (n == null ? "—" : "$" + Math.round(n).toLocaleString("es-AR"));
@@ -285,7 +377,7 @@ function renderRadarRows() {
   const countEl = document.getElementById("radar-visible-count");
   const q = (document.getElementById("table-search")?.value || "").trim().toLowerCase();
 
-  const rows = radarComparisons.filter((c) => {
+  const filteredRows = radarComparisons.filter((c) => {
     const matchChip =
       radarActiveChip === "all" ||
       c.verdict === radarActiveChip ||
@@ -298,6 +390,30 @@ function renderRadarRows() {
       (c.best_ar?.store_name || "").toLowerCase().includes(q);
     return matchChip && matchQ;
   });
+
+  const rSort = tableSortState.radar;
+  const rows = rSort.key
+    ? sortArrayBy(
+        filteredRows,
+        rSort.dir,
+        (c) => {
+          if (rSort.key === "name") return c.kit.name || "";
+          if (rSort.key === "msrp") return c.kit.msrp_jpy > 0 ? Number(c.kit.msrp_jpy) : null;
+          if (rSort.key === "jp") return c.best_jp ? Number(c.best_jp.price_ars_landed) : null;
+          if (rSort.key === "ar") return c.best_ar ? Number(c.best_ar.price_ars_landed || c.best_ar.price_ars_base) : null;
+          if (rSort.key === "verdict") return RADAR_VERDICT_ORDER[c.verdict] ?? 9;
+          return null;
+        },
+        (a, b) => {
+          if (rSort.key === "verdict") {
+            const sa = a.savings_pct ?? -999;
+            const sb = b.savings_pct ?? -999;
+            if (sa !== sb) return sb - sa;
+          }
+          return (a.kit.name || "").localeCompare(b.kit.name || "", "es", { sensitivity: "base", numeric: true });
+        }
+      )
+    : filteredRows;
 
   if (countEl) {
     countEl.textContent = rows.length === radarComparisons.length
@@ -655,7 +771,7 @@ function renderWatchlistViews() {
   const emptyBox = document.getElementById("watchlist-empty");
   const q = (document.getElementById("watchlist-search")?.value || "").trim().toLowerCase();
 
-  const filtered = cachedKits.filter((k) => {
+  const filteredRaw = cachedKits.filter((k) => {
     const matchChip =
       watchlistActiveChip === "all" ||
       (watchlistActiveChip === "active" && k.enabled) ||
@@ -668,6 +784,30 @@ function renderWatchlistViews() {
       (k.notes || "").toLowerCase().includes(q);
     return matchChip && matchQ;
   });
+
+  const wlSort = tableSortState.watchlist;
+  const filtered = wlSort.key
+    ? sortArrayBy(
+        filteredRaw,
+        wlSort.dir,
+        (k) => {
+          if (wlSort.key === "enabled") return Boolean(k.enabled);
+          if (wlSort.key === "name") return k.name || "";
+          if (wlSort.key === "grade") return GRADE_ORDER[k.grade] ?? 99;
+          if (wlSort.key === "msrp") return k.msrp_jpy > 0 ? Number(k.msrp_jpy) : null;
+          if (wlSort.key === "box") return BOX_TIER_ORDER[k.box_tier] ?? 99;
+          return null;
+        },
+        (a, b) => {
+          if (wlSort.key === "grade") {
+            const ya = Number(a.mold_year || 0);
+            const yb = Number(b.mold_year || 0);
+            if (ya !== yb) return yb - ya;
+          }
+          return (a.name || "").localeCompare(b.name || "", "es", { sensitivity: "base", numeric: true });
+        }
+      )
+    : filteredRaw;
 
   if (!filtered.length) {
     tbody.innerHTML = "";
@@ -824,6 +964,104 @@ window.scanSingleKit = async (id) => {
   setTimeout(() => loadOverview(), 2500);
 };
 
+function renderHistoryListingsTable() {
+  const tbody = document.getElementById("kit-listings-tbody");
+  if (!tbody || !cachedHistoryContext) return;
+
+  const hSort = tableSortState.history;
+  const sortListingItems = (arr, isMarket) => {
+    if (!hSort.key) return arr;
+    return sortArrayBy(
+      arr,
+      hSort.dir,
+      (x) => {
+        if (hSort.key === "store") return shortStoreName(x.store_name || "");
+        if (hSort.key === "title") return x.title || "";
+        if (hSort.key === "origin") return x.price_original != null ? Number(x.price_original) : null;
+        if (hSort.key === "base") return x.price_ars_base != null ? Number(x.price_ars_base) : null;
+        if (hSort.key === "landed") {
+          const val = isMarket ? x.prev_price_ars : x.price_ars_landed;
+          return val != null ? Number(val) : null;
+        }
+        if (hSort.key === "status") {
+          return isMarket ? (x.in_stock ? 0 : 1) : (x.is_valid_match ? 0 : 1);
+        }
+        return null;
+      },
+      (a, b) => Number(a.price_ars_landed ?? a.price_ars_base ?? 0) - Number(b.price_ars_landed ?? b.price_ars_base ?? 0)
+    );
+  };
+
+  if (cachedHistoryContext.mode === "market") {
+    const offers = sortListingItems(cachedHistoryContext.offers || [], true);
+    tbody.innerHTML = offers.length
+      ? offers
+          .map(
+            (o) => `<tr data-listing-id="${o.id}" data-store-name="${escapeHtml(o.store_name)}" data-region="${escapeHtml(o.store_region || "")}">
+              <td><strong>${escapeHtml(shortStoreName(o.store_name))}</strong><div class="muted">${escapeHtml(o.seller_name || o.store_region)}</div></td>
+              <td>${escapeHtml(o.title)}</td>
+              <td class="r num">${fmtOrig(o.price_original, o.currency)}</td>
+              <td class="r num"><strong>${fmtARSCompact(o.price_ars_base)}</strong></td>
+              <td class="r num">${o.prev_price_ars ? `<span class="muted">Ant: ${fmtARSCompact(o.prev_price_ars)}</span>` : "—"}</td>
+              <td><span class="badge ${o.in_stock ? "badge-import" : "badge-err"}">${o.in_stock ? "En stock" : "Sin stock"}</span><div class="muted">${escapeHtml(fmtRelativeTime(o.last_seen_at))}</div></td>
+              <td class="r">
+                <a class="link" href="${escapeHtml(o.url)}" target="_blank" rel="noopener">Original ↗</a>
+                ${o.proxy_url && o.proxy_url !== o.url ? ` · <a class="link" href="${escapeHtml(o.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
+              </td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="7" class="muted">Sin ofertas registradas todavía.</td></tr>`;
+    return;
+  }
+
+  const renderListingRow = (l, extraCls = "") => `<tr class="${extraCls}" data-listing-id="${l.id}" data-store-name="${escapeHtml(l.store_name)}" data-region="${escapeHtml(l.store_region || "")}">
+    <td><strong>${escapeHtml(shortStoreName(l.store_name))}</strong><div class="muted">${escapeHtml(l.seller_name)} ${l.seller_type === "official_shop" ? '<span class="badge badge-shop">Oficial</span>' : ""}</div></td>
+    <td>${escapeHtml(l.title)}</td>
+    <td class="r num">${fmtOrig(l.price_original, l.currency)}</td>
+    <td class="r num">${fmtARSCompact(l.price_ars_base)}</td>
+    <td class="r num"><strong>${fmtARSCompact(l.price_ars_landed)}</strong></td>
+    <td><span class="badge ${l.is_valid_match ? "badge-import" : "badge-err"}">${l.is_valid_match ? "Válido" : "Descartado"}</span><div class="muted">${escapeHtml(l.ai_reason)}</div></td>
+    <td class="r">
+      <a class="link" href="${escapeHtml(l.url)}" target="_blank" rel="noopener">Ver ↗</a>
+      ${l.proxy_url && l.proxy_url !== l.url ? `<br/><a class="link" href="${escapeHtml(l.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
+    </td>
+  </tr>`;
+
+  const validList = sortListingItems(cachedHistoryContext.validList || [], false);
+  const discardedList = sortListingItems(cachedHistoryContext.discardedList || [], false);
+
+  if (!validList.length && !discardedList.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center; padding:1.25rem;">Sin publicaciones registradas aún para este kit.</td></tr>`;
+    return;
+  }
+
+  let html = validList.length
+    ? validList.map((l) => renderListingRow(l)).join("")
+    : `<tr><td colspan="7" class="muted" style="text-align:center; padding:0.9rem;">Sin publicaciones válidas en stock actualmente para este kit.</td></tr>`;
+  if (discardedList.length) {
+    const exp = Boolean(cachedHistoryContext.discardedExpanded);
+    html += `<tr class="discarded-toggle-row"><td colspan="7" style="text-align:center; padding:0.55rem;">
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-discarded" data-expanded="${exp ? "1" : "0"}">
+        ${
+          exp
+            ? `Ocultar publicaciones descartadas (${discardedList.length})`
+            : `Mostrar ${discardedList.length} ${discardedList.length === 1 ? "publicación descartada" : "publicaciones descartadas"}`
+        }
+      </button>
+    </td></tr>`;
+    html += discardedList.map((l) => renderListingRow(l, exp ? "discarded-listing-row" : "discarded-listing-row hidden")).join("");
+  }
+  tbody.innerHTML = html;
+  const togBtn = document.getElementById("btn-toggle-discarded");
+  if (togBtn) {
+    togBtn.addEventListener("click", () => {
+      cachedHistoryContext.discardedExpanded = !cachedHistoryContext.discardedExpanded;
+      renderHistoryListingsTable();
+    });
+  }
+}
+
 window.openKitHistory = async (kitId) => {
   const data = await api(`/api/kits/${kitId}/history`);
   const modal = document.getElementById("modal-history");
@@ -838,49 +1076,12 @@ window.openKitHistory = async (kitId) => {
     </span>`;
 
   const tbody = document.getElementById("kit-listings-tbody");
-  const renderListingRow = (l, extraCls = "") => `<tr class="${extraCls}" data-listing-id="${l.id}" data-store-name="${escapeHtml(l.store_name)}" data-region="${escapeHtml(l.store_region || "")}">
-    <td><strong>${escapeHtml(shortStoreName(l.store_name))}</strong><div class="muted">${escapeHtml(l.seller_name)} ${l.seller_type === "official_shop" ? '<span class="badge badge-shop">Oficial</span>' : ""}</div></td>
-    <td>${escapeHtml(l.title)}</td>
-    <td class="r num">${fmtOrig(l.price_original, l.currency)}</td>
-    <td class="r num">${fmtARSCompact(l.price_ars_base)}</td>
-    <td class="r num"><strong>${fmtARSCompact(l.price_ars_landed)}</strong></td>
-    <td><span class="badge ${l.is_valid_match ? "badge-import" : "badge-err"}">${l.is_valid_match ? "Válido" : "Descartado"}</span><div class="muted">${escapeHtml(l.ai_reason)}</div></td>
-    <td class="r">
-      <a class="link" href="${escapeHtml(l.url)}" target="_blank" rel="noopener">Ver ↗</a>
-      ${l.proxy_url && l.proxy_url !== l.url ? `<br/><a class="link" href="${escapeHtml(l.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
-    </td>
-  </tr>`;
-
   const validList = (data.listings || []).filter((l) => l.is_valid_match && l.is_authentic_bandai !== 0);
   const discardedList = (data.listings || []).filter((l) => !l.is_valid_match || l.is_authentic_bandai === 0);
-
-  if (!validList.length && !discardedList.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted" style="text-align:center; padding:1.25rem;">Sin publicaciones registradas aún para este kit.</td></tr>`;
-  } else {
-    let html = validList.length
-      ? validList.map((l) => renderListingRow(l)).join("")
-      : `<tr><td colspan="7" class="muted" style="text-align:center; padding:0.9rem;">Sin publicaciones válidas en stock actualmente para este kit.</td></tr>`;
-    if (discardedList.length) {
-      html += `<tr class="discarded-toggle-row"><td colspan="7" style="text-align:center; padding:0.55rem;">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-discarded" data-expanded="0">
-          Mostrar ${discardedList.length} ${discardedList.length === 1 ? "publicación descartada" : "publicaciones descartadas"}
-        </button>
-      </td></tr>`;
-      html += discardedList.map((l) => renderListingRow(l, "discarded-listing-row hidden")).join("");
-    }
-    tbody.innerHTML = html;
-    const togBtn = document.getElementById("btn-toggle-discarded");
-    if (togBtn) {
-      togBtn.addEventListener("click", () => {
-        const exp = togBtn.dataset.expanded === "1";
-        togBtn.dataset.expanded = exp ? "0" : "1";
-        tbody.querySelectorAll("tr.discarded-listing-row").forEach((tr) => tr.classList.toggle("hidden", exp));
-        togBtn.textContent = exp
-          ? `Mostrar ${discardedList.length} ${discardedList.length === 1 ? "publicación descartada" : "publicaciones descartadas"}`
-          : `Ocultar publicaciones descartadas (${discardedList.length})`;
-      });
-    }
-  }
+  cachedHistoryContext = { mode: "kit", validList, discardedList, discardedExpanded: false };
+  tableSortState.history = { key: "landed", dir: "asc" };
+  syncSortHeaders("history");
+  renderHistoryListingsTable();
 
   if (!modal.open) modal.showModal();
 
@@ -994,9 +1195,83 @@ window.openKitHistory = async (kitId) => {
 let marketActiveChip = "all";
 let cachedMarketItems = [];
 
-async function loadMarket() {
+function renderMarketRows() {
   const tbody = document.getElementById("market-tbody");
   const emptyBox = document.getElementById("market-empty");
+  if (!tbody) return;
+
+  if (!cachedMarketItems.length) {
+    tbody.innerHTML = "";
+    if (emptyBox) emptyBox.classList.remove("hidden");
+    return;
+  }
+  if (emptyBox) emptyBox.classList.add("hidden");
+
+  const mSort = tableSortState.market;
+  const rows = mSort.key
+    ? sortArrayBy(
+        cachedMarketItems,
+        mSort.dir,
+        (m) => {
+          if (mSort.key === "name") return m.name || "";
+          if (mSort.key === "grade") return GRADE_ORDER[m.grade] ?? 99;
+          if (mSort.key === "ar") return m.best_ar ? Number(m.best_ar.price_ars_base) : null;
+          if (mSort.key === "jp") return m.best_jp ? Number(m.best_jp.price_ars_base) : null;
+          if (mSort.key === "stores") return Number(m.stores_count || 0);
+          return null;
+        },
+        (a, b) => {
+          if (mSort.key === "stores") {
+            const diff = Number(b.in_stock_count || 0) - Number(a.in_stock_count || 0);
+            if (diff !== 0) return diff;
+          }
+          return (a.name || "").localeCompare(b.name || "", "es", { sensitivity: "base", numeric: true });
+        }
+      )
+    : cachedMarketItems;
+
+  tbody.innerHTML = rows
+    .map((m) => {
+      const arCell = m.best_ar
+        ? `<div class="num"><strong>${fmtARSCompact(m.best_ar.price_ars_base)}</strong>${m.best_ar.drop_pct ? ` <span class="badge badge-import">-${m.best_ar.drop_pct}%</span>` : ""}</div>
+           <div class="kit-meta">${escapeHtml(shortStoreName(m.best_ar.store_name))}</div>`
+        : `<span class="muted">—</span>`;
+      const jpCell = m.best_jp
+        ? `<div class="num"><strong>${fmtARSCompact(m.best_jp.price_ars_base)}</strong></div>
+           <div class="kit-meta">${fmtOrig(m.best_jp.price_original, m.best_jp.currency)} · ${escapeHtml(shortStoreName(m.best_jp.store_name))}</div>`
+        : `<span class="muted">—</span>`;
+      const wlTag = m.watchlist_kit_id
+        ? `<span class="badge badge-local" style="margin-left:6px;">En Watchlist</span>`
+        : "";
+      const safeKey = escapeHtml(m.canonical_key);
+      const encKey = encodeURIComponent(m.canonical_key);
+      return `<tr>
+        <td>
+          <div class="kit-title">${escapeHtml(m.name)}${wlTag}</div>
+          <div class="kit-meta">Clave: <code>${safeKey}</code> · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
+        </td>
+        <td><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
+        <td class="r">${arCell}</td>
+        <td class="r">${jpCell}</td>
+        <td><span class="badge badge-muted">${m.stores_count} ${m.stores_count === 1 ? "tienda" : "tiendas"}</span> <span class="kit-meta">(${m.in_stock_count} stock)</span></td>
+        <td class="r">
+          <div class="row-actions">
+            <button type="button" class="btn btn-sm" onclick="openMarketHistory(decodeURIComponent('${encKey}'))"><i data-lucide="line-chart" class="ic" aria-hidden="true"></i><span>Historial</span></button>
+            ${
+              m.watchlist_kit_id
+                ? `<button type="button" class="btn btn-ghost btn-sm" onclick="openKitHistory(${m.watchlist_kit_id})">Ver kit</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" onclick="addMarketModelToWatchlist(decodeURIComponent('${encKey}'))">+ Watchlist</button>`
+            }
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+  refreshIcons();
+}
+
+async function loadMarket() {
+  const tbody = document.getElementById("market-tbody");
   const sumEl = document.getElementById("market-summary");
   if (!tbody) return;
 
@@ -1015,51 +1290,7 @@ async function loadMarket() {
     if (sumEl) {
       sumEl.textContent = `${data.total_models} modelos únicos · ${data.total_offers} publicaciones · ${data.drops_count} bajadas detectadas`;
     }
-    if (!cachedMarketItems.length) {
-      tbody.innerHTML = "";
-      if (emptyBox) emptyBox.classList.remove("hidden");
-      return;
-    }
-    if (emptyBox) emptyBox.classList.add("hidden");
-
-    tbody.innerHTML = cachedMarketItems
-      .map((m) => {
-        const arCell = m.best_ar
-          ? `<div class="num"><strong>${fmtARSCompact(m.best_ar.price_ars_base)}</strong>${m.best_ar.drop_pct ? ` <span class="badge badge-import">-${m.best_ar.drop_pct}%</span>` : ""}</div>
-             <div class="kit-meta">${escapeHtml(shortStoreName(m.best_ar.store_name))}</div>`
-          : `<span class="muted">—</span>`;
-        const jpCell = m.best_jp
-          ? `<div class="num"><strong>${fmtARSCompact(m.best_jp.price_ars_base)}</strong></div>
-             <div class="kit-meta">${fmtOrig(m.best_jp.price_original, m.best_jp.currency)} · ${escapeHtml(shortStoreName(m.best_jp.store_name))}</div>`
-          : `<span class="muted">—</span>`;
-        const wlTag = m.watchlist_kit_id
-          ? `<span class="badge badge-local" style="margin-left:6px;">En Watchlist</span>`
-          : "";
-        const safeKey = escapeHtml(m.canonical_key);
-        const encKey = encodeURIComponent(m.canonical_key);
-        return `<tr>
-          <td>
-            <div class="kit-title">${escapeHtml(m.name)}${wlTag}</div>
-            <div class="kit-meta">Clave: <code>${safeKey}</code> · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
-          </td>
-          <td><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
-          <td class="r">${arCell}</td>
-          <td class="r">${jpCell}</td>
-          <td><span class="badge badge-muted">${m.stores_count} ${m.stores_count === 1 ? "tienda" : "tiendas"}</span> <span class="kit-meta">(${m.in_stock_count} stock)</span></td>
-          <td class="r">
-            <div class="row-actions">
-              <button type="button" class="btn btn-sm" onclick="openMarketHistory(decodeURIComponent('${encKey}'))"><i data-lucide="line-chart" class="ic" aria-hidden="true"></i><span>Historial</span></button>
-              ${
-                m.watchlist_kit_id
-                  ? `<button type="button" class="btn btn-ghost btn-sm" onclick="openKitHistory(${m.watchlist_kit_id})">Ver kit</button>`
-                  : `<button type="button" class="btn btn-primary btn-sm" onclick="addMarketModelToWatchlist(decodeURIComponent('${encKey}'))">+ Watchlist</button>`
-              }
-            </div>
-          </td>
-        </tr>`;
-      })
-      .join("");
-    refreshIcons();
+    renderMarketRows();
   } catch (err) {
     toast(`Error cargando mercado global: ${err.message}`);
   }
@@ -1070,25 +1301,10 @@ window.openMarketHistory = async (canonicalKey) => {
   const modal = document.getElementById("modal-history");
   document.getElementById("kit-detail-title").innerHTML = `${escapeHtml(data.name)} <span class="badge badge-muted" style="margin-left:6px;">${escapeHtml(data.grade)} · BD Global</span>`;
 
-  const tbody = document.getElementById("kit-listings-tbody");
-  tbody.innerHTML = (data.offers || []).length
-    ? data.offers
-        .map(
-          (o) => `<tr data-listing-id="${o.id}" data-store-name="${escapeHtml(o.store_name)}" data-region="${escapeHtml(o.store_region || "")}">
-            <td><strong>${escapeHtml(shortStoreName(o.store_name))}</strong><div class="muted">${escapeHtml(o.seller_name || o.store_region)}</div></td>
-            <td>${escapeHtml(o.title)}</td>
-            <td class="r num">${fmtOrig(o.price_original, o.currency)}</td>
-            <td class="r num"><strong>${fmtARSCompact(o.price_ars_base)}</strong></td>
-            <td class="r num">${o.prev_price_ars ? `<span class="muted">Ant: ${fmtARSCompact(o.prev_price_ars)}</span>` : "—"}</td>
-            <td><span class="badge ${o.in_stock ? "badge-import" : "badge-err"}">${o.in_stock ? "En stock" : "Sin stock"}</span><div class="muted">${escapeHtml(fmtRelativeTime(o.last_seen_at))}</div></td>
-            <td class="r">
-              <a class="link" href="${escapeHtml(o.url)}" target="_blank" rel="noopener">Original ↗</a>
-              ${o.proxy_url && o.proxy_url !== o.url ? ` · <a class="link" href="${escapeHtml(o.proxy_url)}" target="_blank" rel="noopener">Proxy ↗</a>` : ""}
-            </td>
-          </tr>`
-        )
-        .join("")
-    : `<tr><td colspan="7" class="muted">Sin ofertas registradas todavía.</td></tr>`;
+  cachedHistoryContext = { mode: "market", offers: data.offers || [] };
+  tableSortState.history = { key: "base", dir: "asc" };
+  syncSortHeaders("history");
+  renderHistoryListingsTable();
 
   modal.showModal();
 
@@ -1845,7 +2061,37 @@ function renderRunsViews() {
     return;
   }
 
-  tbody.innerHTML = cachedRuns
+  const runDurMs = (r) => {
+    if (!r.started_at || !r.finished_at) return null;
+    const a = Date.parse(r.started_at);
+    const b = Date.parse(r.finished_at);
+    return Number.isNaN(a) || Number.isNaN(b) || b < a ? null : b - a;
+  };
+  const runSort = tableSortState.runs;
+  const sortedRuns = runSort.key
+    ? sortArrayBy(
+        cachedRuns,
+        runSort.dir,
+        (r) => {
+          if (runSort.key === "id") return Number(r.id || 0);
+          if (runSort.key === "trigger") return runTriggerMeta(r.trigger).label;
+          if (runSort.key === "status") return runStatusMeta(r.status).label;
+          if (runSort.key === "kits") return Number(r.kits_scanned || 0);
+          if (runSort.key === "listings") return Number(r.listings_found || 0);
+          if (runSort.key === "alerts") return Number(r.new_alerts || 0);
+          if (runSort.key === "ai") return Number(r.ai_calls || 0);
+          if (runSort.key === "duration") return runDurMs(r);
+          if (runSort.key === "started") {
+            const ts = Date.parse(r.started_at || "");
+            return Number.isNaN(ts) ? null : ts;
+          }
+          return null;
+        },
+        (a, b) => Number(b.id || 0) - Number(a.id || 0)
+      )
+    : cachedRuns;
+
+  tbody.innerHTML = sortedRuns
     .map((r) => {
       const st = runStatusMeta(r.status);
       const tr = runTriggerMeta(r.trigger);
@@ -1865,7 +2111,7 @@ function renderRunsViews() {
     .join("");
 
   if (mobWrap) {
-    const visibleRuns = showAllRunsMobile ? cachedRuns : cachedRuns.slice(0, 5);
+    const visibleRuns = showAllRunsMobile ? sortedRuns : sortedRuns.slice(0, 5);
     const cardsHtml = visibleRuns
       .map((r) => {
         const st = runStatusMeta(r.status);
@@ -1947,6 +2193,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   refreshIcons();
   initTabs();
+  initSortableTables();
   cachedAdapters = await api("/api/adapters");
   document.getElementById("store-adapter-select").innerHTML = cachedAdapters
     .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label)}</option>`)

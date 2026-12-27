@@ -676,6 +676,45 @@ html, body {
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
 }
+.data-table thead th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.data-table thead th.sortable::after {
+  content: "⇅";
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 0.68rem;
+  opacity: 0.35;
+  vertical-align: middle;
+  transition: opacity 0.14s, color 0.14s;
+}
+.data-table thead th.sortable:hover,
+.data-table thead th.sortable:focus-visible {
+  color: var(--text);
+  background: var(--row-hover);
+  outline: none;
+}
+.data-table thead th.sortable:hover::after,
+.data-table thead th.sortable:focus-visible::after {
+  opacity: 0.8;
+}
+.data-table thead th.sortable.sort-asc,
+.data-table thead th.sortable.sort-desc {
+  color: var(--accent-text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.data-table thead th.sortable.sort-asc::after {
+  content: "▲";
+  color: var(--accent);
+  opacity: 1;
+}
+.data-table thead th.sortable.sort-desc::after {
+  content: "▼";
+  color: var(--accent);
+  opacity: 1;
+}
 .data-table th.r, .data-table td.r { text-align: right; }
 .data-table tbody tr { transition: background 0.12s; }
 .data-table tbody tr:hover { background: var(--row-hover); }

@@ -16,10 +16,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-24" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-25" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-29" defer></script>
+  <script src="/static/app.js?v={{ version }}-30" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -115,11 +115,11 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Kit</th>
-                <th class="r">MSRP JP</th>
-                <th class="r">Mejor Japón (Landed ARS)</th>
-                <th class="r">Mejor Local (ARS)</th>
-                <th>Veredicto</th>
+                <th class="sortable" data-sort-table="radar" data-sort-key="name" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Kit</th>
+                <th class="r sortable" data-sort-table="radar" data-sort-key="msrp" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">MSRP JP</th>
+                <th class="r sortable" data-sort-table="radar" data-sort-key="jp" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Mejor Japón (Landed ARS)</th>
+                <th class="r sortable" data-sort-table="radar" data-sort-key="ar" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Mejor Local (ARS)</th>
+                <th class="sortable" data-sort-table="radar" data-sort-key="verdict" data-sort-default="asc" tabindex="0" role="button" aria-sort="ascending">Veredicto</th>
                 <th class="r"><span class="sr-only">Acciones</span></th>
               </tr>
             </thead>
@@ -170,11 +170,11 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Activo</th>
-                <th>Kit</th>
-                <th>Grado / Año</th>
-                <th class="r">MSRP (¥)</th>
-                <th>Caja</th>
+                <th class="sortable" data-sort-table="watchlist" data-sort-key="enabled" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Activo</th>
+                <th class="sortable" data-sort-table="watchlist" data-sort-key="name" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Kit</th>
+                <th class="sortable" data-sort-table="watchlist" data-sort-key="grade" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Grado / Año</th>
+                <th class="r sortable" data-sort-table="watchlist" data-sort-key="msrp" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">MSRP (¥)</th>
+                <th class="sortable" data-sort-table="watchlist" data-sort-key="box" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Caja</th>
                 <th>Fuentes de búsqueda</th>
                 <th class="r">Acciones</th>
               </tr>
@@ -228,11 +228,11 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Modelo (Unificado)</th>
-                <th>Grado</th>
-                <th class="r">Mejor AR (Base)</th>
-                <th class="r">Mejor JP (Base)</th>
-                <th>Cobertura</th>
+                <th class="sortable" data-sort-table="market" data-sort-key="name" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Modelo (Unificado)</th>
+                <th class="sortable" data-sort-table="market" data-sort-key="grade" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Grado</th>
+                <th class="r sortable" data-sort-table="market" data-sort-key="ar" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Mejor AR (Base)</th>
+                <th class="r sortable" data-sort-table="market" data-sort-key="jp" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Mejor JP (Base)</th>
+                <th class="sortable" data-sort-table="market" data-sort-key="stores" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Cobertura</th>
                 <th class="r">Acciones</th>
               </tr>
             </thead>
@@ -625,15 +625,15 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>#</th>
-                <th>Disparo</th>
-                <th>Estado</th>
-                <th class="r">Kits / Consultas</th>
-                <th class="r">Listados</th>
-                <th class="r">Alertas</th>
-                <th class="r">IA</th>
-                <th class="r">Duración</th>
-                <th>Inicio</th>
+                <th class="sortable" data-sort-table="runs" data-sort-key="id" data-sort-default="desc" tabindex="0" role="button" aria-sort="descending">#</th>
+                <th class="sortable" data-sort-table="runs" data-sort-key="trigger" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Disparo</th>
+                <th class="sortable" data-sort-table="runs" data-sort-key="status" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Estado</th>
+                <th class="r sortable" data-sort-table="runs" data-sort-key="kits" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Kits / Consultas</th>
+                <th class="r sortable" data-sort-table="runs" data-sort-key="listings" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Listados</th>
+                <th class="r sortable" data-sort-table="runs" data-sort-key="alerts" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Alertas</th>
+                <th class="r sortable" data-sort-table="runs" data-sort-key="ai" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">IA</th>
+                <th class="r sortable" data-sort-table="runs" data-sort-key="duration" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Duración</th>
+                <th class="sortable" data-sort-table="runs" data-sort-key="started" data-sort-default="desc" tabindex="0" role="button" aria-sort="none">Inicio</th>
               </tr>
             </thead>
             <tbody id="runs-tbody"></tbody>
@@ -963,12 +963,12 @@
       <table class="data-table">
         <thead>
           <tr>
-            <th>Tienda / Vendedor</th>
-            <th>Título</th>
-            <th class="r">Origen</th>
-            <th class="r">Base (ARS)</th>
-            <th class="r">Landed (ARS)</th>
-            <th>Validación IA</th>
+            <th class="sortable" data-sort-table="history" data-sort-key="store" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Tienda / Vendedor</th>
+            <th class="sortable" data-sort-table="history" data-sort-key="title" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Título</th>
+            <th class="r sortable" data-sort-table="history" data-sort-key="origin" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Origen</th>
+            <th class="r sortable" data-sort-table="history" data-sort-key="base" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Base (ARS)</th>
+            <th class="r sortable" data-sort-table="history" data-sort-key="landed" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Landed (ARS)</th>
+            <th class="sortable" data-sort-table="history" data-sort-key="status" data-sort-default="asc" tabindex="0" role="button" aria-sort="none">Validación IA</th>
             <th class="r">Links</th>
           </tr>
         </thead>
