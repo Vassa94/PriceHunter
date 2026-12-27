@@ -249,6 +249,20 @@ INITIAL_STORES: list[dict] = [
         "enabled": 1,
     },
     {
+        "slug": "yahoo_auctions_jp",
+        "name": "Yahoo! Auctions / JDirect JP (Compra Ya · Proxy)",
+        "region": "JP",
+        "currency": "JPY",
+        "adapter": "yahoo_auctions_jp",
+        "base_url": "https://auctions.yahoo.co.jp",
+        "search_url_template": "https://auctions.yahoo.co.jp/search/search?p={query}&fixed=1&istatus=1,3",
+        "trust_level": "marketplace",
+        "supports_free_shipping": 0,
+        "official_sellers_only": 0,
+        "config_json": {"global_sweep": True, "catalog_cache_hours": 6},
+        "enabled": 1,
+    },
+    {
         "slug": "hobbiesmoron_ar",
         "name": "Hobbies Morón (AR)",
         "region": "AR",
@@ -443,9 +457,13 @@ def seed_initial_data(db: Database) -> dict[str, int]:
                 )
                 if cur.rowcount:
                     stores_added += 1
+            for mk in ("migration_stores_20261226_v1", "migration_stores_20261226_v2"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (mk, json.dumps({"done": True}), now),
+                )
         else:
-            # Migración única idempotente para bases existentes: agrega las 5 tiendas nuevas verificadas
-            # (AmiAmi, Plaza Japan, Hobbies Morón, Shibuya, GeekOn!) UNA sola vez sin restaurar tiendas borradas previas.
+            # Migración única idempotente v1: agrega las 5 tiendas verificadas sin restaurar tiendas borradas previas
             mig_key = "migration_stores_20261226_v1"
             done = conn.execute("SELECT 1 FROM app_settings WHERE key = ?", (mig_key,)).fetchone()
             if not done:
@@ -482,6 +500,51 @@ def seed_initial_data(db: Database) -> dict[str, int]:
                 conn.execute(
                     "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
                     (mig_key, json.dumps({"done": True}), now),
+                )
+
+            # Migración única idempotente v2: agrega Yahoo! Auctions JP (Compra Ya) y limpia tiendas JP con bloqueo permanente desactivadas
+            mig_v2 = "migration_stores_20261226_v2"
+            done_v2 = conn.execute("SELECT 1 FROM app_settings WHERE key = ?", (mig_v2,)).fetchone()
+            if not done_v2:
+                for s in INITIAL_STORES:
+                    if s["slug"] != "yahoo_auctions_jp":
+                        continue
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO stores (
+                            slug, name, region, currency, adapter, base_url, search_url_template,
+                            trust_level, supports_free_shipping, official_sellers_only,
+                            config_json, enabled, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            s["slug"],
+                            s["name"],
+                            s["region"],
+                            s["currency"],
+                            s["adapter"],
+                            s["base_url"],
+                            s["search_url_template"],
+                            s["trust_level"],
+                            s["supports_free_shipping"],
+                            s["official_sellers_only"],
+                            json.dumps(s.get("config_json", {}), ensure_ascii=False),
+                            s["enabled"],
+                            now,
+                        ),
+                    )
+                    if cur.rowcount:
+                        stores_added += 1
+                dead_rows = conn.execute(
+                    "SELECT id FROM stores WHERE enabled = 0 AND slug IN ('surugaya_jp', 'surugaya_en', 'mercari_jp', 'jdirect_shopping', 'amazon_jp')"
+                ).fetchall()
+                for dr in dead_rows:
+                    did = int(dr["id"])
+                    conn.execute("DELETE FROM app_settings WHERE key = ?", (f"store_catalog_cache_{did}",))
+                    conn.execute("DELETE FROM stores WHERE id = ?", (did,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (mig_v2, json.dumps({"done": True}), now),
                 )
 
         existing_kits = conn.execute("SELECT COUNT(*) FROM kits").fetchone()[0]

@@ -120,6 +120,7 @@ _NOISE_PATTERNS = (
     "vibration stars", "warhammer", "games workshop", "funko", "nendoroid",
     "figma", "pop up parade", "expansion parts", "expansion set", "option parts",
     "effect parts", "effect set", "builders parts", "manipulators", "hdm-", "lotecito",
+    "改造パーツ", "3dプリント", "ガレージキット", "レジンキット",
 )
 
 _EDITION_GUARD_TOKENS = (

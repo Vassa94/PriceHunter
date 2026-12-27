@@ -22,6 +22,7 @@ from pricehunter.connectors.jp_stores import (
     PlazaJapanConnector,
     SurugayaENConnector,
     SurugayaJPConnector,
+    YahooAuctionsJPConnector,
 )
 
 ADAPTER_MAP: dict[str, type[BaseConnector]] = {
@@ -29,6 +30,7 @@ ADAPTER_MAP: dict[str, type[BaseConnector]] = {
     "surugaya_en": SurugayaENConnector,
     "mercari_jp": MercariJPConnector,
     "jdirect_shopping": JDirectShoppingConnector,
+    "yahoo_auctions_jp": YahooAuctionsJPConnector,
     "mandarake": MandarakeConnector,
     "amazon_jp": AmazonJPConnector,
     "hlj": HLJConnector,
@@ -49,12 +51,8 @@ AVAILABLE_ADAPTERS = [
     {"id": "mercadolibre_ar", "label": "Mercado Libre Argentina", "region": "AR"},
     {"id": "amiami", "label": "AmiAmi Japan (API oficial · Nuevo + Pre-owned)", "region": "JP"},
     {"id": "plaza_japan", "label": "Plaza Japan (Directo · Osaka)", "region": "JP"},
-    {"id": "surugaya_jp", "label": "Suruga-ya Japón", "region": "JP"},
-    {"id": "surugaya_en", "label": "Suruga-ya Internacional (EN)", "region": "JP"},
-    {"id": "mercari_jp", "label": "Mercari Japan (Shops + Particulares)", "region": "JP"},
-    {"id": "jdirect_shopping", "label": "JDirectItems Shopping", "region": "JP"},
+    {"id": "yahoo_auctions_jp", "label": "Yahoo! Auctions / JDirect JP (Compra Ya · Proxy)", "region": "JP"},
     {"id": "mandarake", "label": "Mandarake Japan", "region": "JP"},
-    {"id": "amazon_jp", "label": "Amazon Japan", "region": "JP"},
     {"id": "hlj", "label": "HobbyLink Japan (HLJ)", "region": "JP"},
 ]
 

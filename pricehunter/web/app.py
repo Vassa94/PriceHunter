@@ -166,6 +166,8 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         ai_cfg = db.get_setting("ai")
         sched_cfg = db.get_setting("schedule")
         alert_rules = db.get_setting("alert_rules")
+        landed_cfg = db.get_setting("landed_cost")
+        proxy_name = str(landed_cfg.get("proxy_name") or "JPFans")
         local_margin_pct = float(alert_rules.get("local_beats_import_margin_pct") or 10.0)
         local_margin_mult = 1.0 + local_margin_pct / 100.0
 
@@ -264,6 +266,10 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                 verdict = "solo_ar"
                 verdict_label = "Solo en AR"
 
+            try:
+                qjp_list = json.loads(k.get("queries_jp") or "[]")
+            except Exception:
+                qjp_list = []
             comparisons.append(
                 {
                     "kit": {
@@ -275,6 +281,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
                         "msrp_jpy": k["msrp_jpy"],
                         "box_tier": k["box_tier"],
                         "target_ars_local": k.get("target_ars_local"),
+                        "query_jp": str(qjp_list[0]) if qjp_list else k["name"],
                         "enabled": bool(k["enabled"]),
                         "notes": k["notes"],
                     },
@@ -332,6 +339,7 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
         return {
             "fx": fx,
+            "proxy_name": proxy_name,
             "kpis": {
                 "kits_total": len(kits),
                 "kits_enabled": sum(1 for k in kits if k["enabled"]),

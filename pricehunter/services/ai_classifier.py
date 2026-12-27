@@ -143,6 +143,10 @@ DISTINCT_VARIANT_MARKERS: tuple[str, ...] = (
     "cross contrast",
     "ichiban kuji",
     "ichibankuji",
+    "改造パーツ",
+    "3dプリント",
+    "ガレージキット",
+    "レジンキット",
 )
 
 # Detector de packs múltiples / bundles / lotes (ej. "(x2)", "2個セット", "Set of 2", "Pack x2")

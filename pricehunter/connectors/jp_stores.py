@@ -597,7 +597,7 @@ class HLJConnector(BaseConnector):
 class AmiAmiConnector(BaseConnector):
     """Conector oficial para AmiAmi (API JSON pública, nuevos + pre-owned sin abrir, envío directo desde Japón)."""
 
-    rate_limit_delay = 0.8
+    rate_limit_delay = 2.2
     DEFAULT_SWEEP_QUERIES = ("HG 1/144 Gundam", "RG 1/144 Gundam", "MG 1/100 Gundam")
     default_sweep_max_results = 50
     default_cache_hours = 6.0
@@ -632,7 +632,10 @@ class AmiAmiConnector(BaseConnector):
                     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 ),
                 "X-User-Key": "amiami_dev",
-                "Accept": "application/json",
+                "Origin": "https://www.amiami.com",
+                "Referer": "https://www.amiami.com/",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
             },
             timeout=self.timeout_seconds,
         )
@@ -758,6 +761,110 @@ class PlazaJapanConnector(BaseConnector):
                     seller_type="official_shop",
                     condition_hint="new_unbuilt",
                     in_stock=in_stock,
+                    image_url=img_url,
+                )
+            )
+            if len(results) >= max_results:
+                break
+        return results
+
+
+class YahooAuctionsJPConnector(BaseConnector):
+    """Conector público para Yahoo! Auctions / JDirectItems Auction Japón (solo precios fijos Compra Ya / 即決, vía proxy)."""
+
+    rate_limit_delay = 1.2
+    DEFAULT_SWEEP_QUERIES = (
+        "ガンプラ HG 1/144 未組立",
+        "ガンプラ RG 1/144 未組立",
+        "ガンプラ MG 1/100 未組立",
+    )
+    default_sweep_max_results = 48
+    default_cache_hours = 6.0
+
+    async def search(
+        self,
+        client: httpx.AsyncClient,
+        query: str,
+        max_results: int = 12,
+    ) -> list[RawListing]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        # fixed=1 filtra a precio fijo / Compra Ya (即決); istatus=1,3 filtra a Nuevo / Sin abrir
+        url = (
+            f"{self.base_url}/search/search?p={quote_plus(q)}"
+            f"&fixed=1&istatus=1,3&n={max(20, min(int(max_results or 20), 50))}"
+        )
+        html = await self.fetch_text(client, url)
+        return self.parse_html(html, max_results=max_results)
+
+    def parse_html(self, html: str, max_results: int = 48) -> list[RawListing]:
+        soup = BeautifulSoup(html, "lxml")
+        nd_el = soup.select_one("script#__NEXT_DATA__")
+        if not nd_el or not nd_el.string:
+            return []
+        try:
+            payload = json.loads(nd_el.string)
+            items = (
+                payload.get("props", {})
+                .get("pageProps", {})
+                .get("initialState", {})
+                .get("search", {})
+                .get("items", {})
+                .get("listing", {})
+                .get("items")
+                or []
+            )
+        except Exception:
+            return []
+
+        results: list[RawListing] = []
+        seen: set[str] = set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            aid = str(it.get("auctionId") or "").strip()
+            title = str(it.get("title") or "").strip()
+            if not aid or not title or aid in seen:
+                continue
+            # Solo aceptar publicaciones con precio fijo / Compra Ya (即決) para no mezclar pujas iniciales falsas
+            raw_price = it.get("buyNowPrice") or (it.get("price") if (it.get("isFixedPrice") or it.get("isFleamarketItem")) else 0)
+            try:
+                price = float(raw_price or 0)
+            except (TypeError, ValueError):
+                price = 0.0
+            if price < 400:
+                continue
+            # Filtrar piezas 3D / resina / calcomanías ya en origen
+            t_low = title.lower()
+            if any(bad in t_low or bad in title for bad in ("改造パーツ", "3dプリント", "デカール", "ガレージキット", "レジン", "ジャンク", "組立済", "完成品")):
+                continue
+            seen.add(aid)
+            seller_obj = it.get("seller") if isinstance(it.get("seller"), dict) else {}
+            is_store = bool(seller_obj.get("isStore") or seller_obj.get("isCertifiedStore"))
+            seller_name = str(seller_obj.get("displayName") or "").strip()
+            if not seller_name or set(seller_name) == {"*"}:
+                seller_name = "Yahoo! Auctions Store JP" if is_store else "Yahoo! Auctions JP"
+            seller_type = detect_jp_seller_type(seller_name)
+            if is_store and seller_type == "private_reseller":
+                seller_type = "retail_store"
+            if self.official_sellers_only and seller_type not in ("official_shop", "retail_store"):
+                continue
+
+            item_url = f"https://page.auctions.yahoo.co.jp/jp/auction/{aid}"
+            img_url = str(it.get("imageUrl") or "").strip()
+            results.append(
+                RawListing(
+                    external_id=aid,
+                    title=title,
+                    url=item_url,
+                    proxy_url=build_proxy_url(item_url, self.proxy_name),
+                    price_original=price,
+                    currency="JPY",
+                    seller_name=seller_name,
+                    seller_type=seller_type,
+                    condition_hint=detect_condition_hint(title) if detect_condition_hint(title) != "unknown" else "new_unbuilt",
+                    in_stock=True,
                     image_url=img_url,
                 )
             )

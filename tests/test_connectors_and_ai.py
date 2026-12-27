@@ -1580,6 +1580,81 @@ def test_amiami_plaza_japan_connectors_and_oneshot_store_migration(tmp_path: Pat
         assert conn.execute("SELECT COUNT(*) FROM stores WHERE slug = 'geekon_ar'").fetchone()[0] == 0
 
 
+def test_yahoo_auctions_jp_connector_and_dead_store_cleanup_migration(tmp_path: Path):
+    """Valida YahooAuctionsJPConnector (__NEXT_DATA__ Compra Ya, descarte 3D/subasta sin即決) y migración v2 que limpia tiendas bloqueadas."""
+    from pricehunter.connectors.jp_stores import YahooAuctionsJPConnector
+
+    ya = YahooAuctionsJPConnector(
+        {"slug": "yahoo_auctions_jp", "name": "Yahoo! Auctions JP", "region": "JP", "currency": "JPY", "base_url": "https://auctions.yahoo.co.jp", "config_json": "{}"},
+        proxy_name="JPFans",
+    )
+    nd_payload = {
+        "props": {
+            "pageProps": {
+                "initialState": {
+                    "search": {
+                        "items": {
+                            "listing": {
+                                "items": [
+                                    {
+                                        "auctionId": "x111",
+                                        "title": "未組立 BANDAI HG 1/144 ダリルバルデ ガンプラ",
+                                        "price": 1650,
+                                        "buyNowPrice": 1650,
+                                        "isFixedPrice": True,
+                                        "seller": {"displayName": "ホビーショップ", "isStore": True},
+                                        "imageUrl": "https://img.example/daril.jpg",
+                                    },
+                                    {
+                                        "auctionId": "x222",
+                                        "title": "ANUBIS 1/144 HG ダリルバルデ 用 改造パーツ 3Dプリント品",
+                                        "price": 2580,
+                                        "buyNowPrice": 2580,
+                                        "isFixedPrice": True,
+                                        "seller": {"displayName": "********", "isStore": False},
+                                    },
+                                    {
+                                        "auctionId": "x333",
+                                        "title": "HG 1/144 ダリルバルデ (Solo puja sin Compra Ya)",
+                                        "price": 500,
+                                        "buyNowPrice": 0,
+                                        "isFixedPrice": False,
+                                        "isFleamarketItem": False,
+                                        "seller": {"displayName": "********", "isStore": False},
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    html = f'<html><head><script id="__NEXT_DATA__" type="application/json">{json.dumps(nd_payload)}</script></head><body></body></html>'
+    items = ya.parse_html(html)
+    assert len(items) == 1
+    assert items[0].external_id == "x111"
+    assert items[0].price_original == 1650.0
+    assert items[0].seller_type == "retail_store"
+    assert "jpfans.com" in items[0].proxy_url
+    assert items[0].url == "https://page.auctions.yahoo.co.jp/jp/auction/x111"
+
+    # Migración v2 sobre BD existente: agrega yahoo_auctions_jp y elimina las 5 tiendas bloqueadas desactivadas
+    db = Database(tmp_path / "mig_v2.db")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        conn.execute("DELETE FROM stores WHERE slug = 'yahoo_auctions_jp'")
+        conn.execute("UPDATE stores SET enabled = 0 WHERE slug IN ('surugaya_jp', 'surugaya_en', 'mercari_jp', 'jdirect_shopping', 'amazon_jp')")
+        conn.execute("DELETE FROM app_settings WHERE key = 'migration_stores_20261226_v2'")
+    seed_initial_data(db)
+    with db.connect() as conn:
+        slugs = {r["slug"] for r in conn.execute("SELECT slug FROM stores").fetchall()}
+        assert "yahoo_auctions_jp" in slugs
+        for dead in ("surugaya_jp", "surugaya_en", "mercari_jp", "jdirect_shopping", "amazon_jp"):
+            assert dead not in slugs
+
+
+
 
 
 

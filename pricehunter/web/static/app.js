@@ -247,6 +247,15 @@ function renderRadarChips(comparisons) {
   });
 }
 
+function buildJpProxySearchUrl(kit) {
+  const q = (kit.query_jp || kit.name || "").trim();
+  const enc = encodeURIComponent(q);
+  const proxy = String(window.__lastOverview?.proxy_name || cachedSettings?.landed_cost?.proxy_name || "JPFans").toLowerCase();
+  if (proxy === "zenmarket") return `https://zenmarket.jp/en/mercari.aspx?q=${enc}`;
+  if (proxy === "buyee") return `https://buyee.jp/mercari/search?keyword=${enc}`;
+  return `https://www.jpfans.com/search?keyword=${enc}`;
+}
+
 function buildRadarPrimaryAction(c, isMobile = false) {
   const mlSlug = encodeURIComponent(c.kit.name.replace(/[()]/g, "").trim().replace(/\s+/g, "-"));
   const sz = isMobile ? "" : " btn-sm";
@@ -362,6 +371,7 @@ function renderRadarRows() {
         <td class="r">
           <div class="row-actions">
             ${buildRadarPrimaryAction(c, false)}
+            <a class="btn btn-ghost btn-sm" href="${escapeHtml(buildJpProxySearchUrl(c.kit))}" target="_blank" rel="noopener" title="Buscar en japonés en ${escapeHtml(window.__lastOverview?.proxy_name || "JPFans")} (${escapeHtml(c.kit.query_jp || c.kit.name)})">JP ↗</a>
             <button type="button" class="btn btn-ghost btn-sm" onclick="openKitHistory(${c.kit.id})">Historial</button>
           </div>
         </td>
@@ -429,6 +439,7 @@ function renderRadarRows() {
           <div class="price-compare">${jpBox}${arBox}</div>
           <div class="card-actions">
             ${buildRadarPrimaryAction(c, true)}
+            <a class="btn btn-ghost" href="${escapeHtml(buildJpProxySearchUrl(c.kit))}" target="_blank" rel="noopener" title="Buscar en japonés en ${escapeHtml(window.__lastOverview?.proxy_name || "JPFans")}">JP ↗</a>
             <button type="button" class="btn btn-ghost" onclick="openKitHistory(${c.kit.id})">Historial</button>
           </div>
         </article>`;
