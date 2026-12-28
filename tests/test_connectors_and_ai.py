@@ -1654,6 +1654,104 @@ def test_yahoo_auctions_jp_connector_and_dead_store_cleanup_migration(tmp_path: 
             assert dead not in slugs
 
 
+def test_market_japanese_translation_and_noise_filter(tmp_path: Path):
+    """Traduce por lote títulos JP en Mercado Global (cacheado en listing_identities) y filtra bootlegs/armas JP."""
+    from pricehunter.services.market_index import MarketIndexService, has_cjk, is_accessory_or_tool
+
+    # 1. Ruido japonés determinístico (0 tokens)
+    assert is_accessory_or_tool("RG 1/144 RX-78-2 ガンダム Ver.2.0用武器セット")
+    assert is_accessory_or_tool("MG 1/100 互換品 Kosmos ガンダム・ヴィダール用 LEDユニット 本体無し")
+    assert is_accessory_or_tool("1/144 HG ガンダムアスタロト 海外他社製")
+    assert not is_accessory_or_tool("HGUC 1/144 ギラ・ドーガ(レズン・シュナイダー専用機)")
+
+    # 2. Traducción batch cacheada en listing_identities + unificación con oferta AR
+    db = Database(tmp_path / "mkt_jp_tr.db")
+    seed_initial_data(db)
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key", "model": "gemini-3.5-flash-lite"})
+    with db.connect() as conn:
+        ya_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'yahoo_auctions_jp'").fetchone())
+        ar_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+
+    idx = MarketIndexService(db)
+    idx.ingest_store_items(
+        ya_store,
+        [
+            RawListing(
+                external_id="ya1",
+                title="HGUC 1/144 ギラ・ドーガ(レズン・シュナイダー専用機) 未組立",
+                url="https://page.auctions.yahoo.co.jp/jp/auction/ya1",
+                price_original=3800.0,
+                currency="JPY",
+                in_stock=True,
+            ),
+            RawListing(
+                external_id="ya2",
+                title="HG 1/144 デュエルブリッツガンダム SEED FREEDOM",
+                url="https://page.auctions.yahoo.co.jp/jp/auction/ya2",
+                price_original=2600.0,
+                currency="JPY",
+                in_stock=True,
+            ),
+            RawListing(
+                external_id="ya3",
+                title="HG 1/144 ギャンシュトローム ＆ デュエルブリッツガンダム",
+                url="https://page.auctions.yahoo.co.jp/jp/auction/ya3",
+                price_original=5500.0,
+                currency="JPY",
+                in_stock=True,
+            ),
+        ],
+    )
+    idx.ingest_store_items(
+        ar_store,
+        [
+            RawListing(
+                external_id="ar1",
+                title="Bandai HGCE 1/144 Duel Blitz Gundam Model Kit",
+                url="https://gunpla.com.ar/duel-blitz",
+                price_original=92000.0,
+                currency="ARS",
+                in_stock=True,
+            ),
+        ],
+    )
+
+    clf = AIClassifier(db)
+    fake_json = json.dumps(
+        {
+            "items": [
+                {"i": 0, "n": "HG 1/144 Geara Doga (Rezin Schnyder Custom)", "g": "HG", "ok": True},
+                {"i": 1, "n": "HG 1/144 Duel Blitz Gundam", "g": "HG", "ok": True},
+                {"i": 2, "n": "", "g": "HG", "ok": False},
+            ]
+        }
+    )
+    with patch.object(AIClassifier, "_invoke_with_fallback", return_value=(fake_json, "gemini-3.5-flash-lite")):
+        res = clf.translate_japanese_market_offers(max_batches=2, batch_size=35)
+    assert res["translated"] == 2
+    assert res["invalidated"] == 1
+    assert res["ai_calls"] == 1
+
+    idx.recanonicalize_all()
+    grouped = idx.list_grouped(only_in_stock=True, limit=50)
+    by_key = {m["canonical_key"]: m for m in grouped["items"]}
+
+    # Geara Doga traducido sin caracteres JP
+    assert any("Geara Doga" in m["name"] for m in grouped["items"])
+    assert not any(has_cjk(m["name"]) for m in grouped["items"])
+    # Duel Blitz JP se unificó automáticamente con Gunpla AR en la misma fila
+    assert "hg|blitz|duel" in by_key
+    assert by_key["hg|blitz|duel"]["stores_count"] == 2
+    assert by_key["hg|blitz|duel"]["best_ar"] is not None
+    assert by_key["hg|blitz|duel"]["best_jp"] is not None
+
+    # Segunda pasada: 0 llamadas IA porque quedó cacheado en listing_identities
+    with patch.object(AIClassifier, "_invoke_with_fallback", side_effect=AssertionError("No debe volver a llamar IA")):
+        res2 = clf.translate_japanese_market_offers(max_batches=2, batch_size=35)
+    assert res2["ai_calls"] == 0
+
+
+
 
 
 

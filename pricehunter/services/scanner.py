@@ -835,6 +835,15 @@ class ScanService:
                     all_new_alerts.extend(kit_alerts)
                     self.progress["done_kits"] = kit_idx + 1
 
+            # Traducir por lotes cualquier oferta nueva en japonés de Mercado Global (cacheado permanente en SQLite)
+            if kit_id is None:
+                try:
+                    tr_res = await classifier.translate_japanese_market_offers_async(max_batches=4, batch_size=35)
+                    if tr_res.get("translated") or tr_res.get("invalidated"):
+                        self.market_index.recanonicalize_all()
+                except Exception as exc:
+                    logger.debug("Error traduciendo títulos JP de Mercado Global: %s", exc)
+
             await dispatcher.dispatch_alerts(all_new_alerts)
 
             finished = utcnow_iso()

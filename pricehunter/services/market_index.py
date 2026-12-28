@@ -120,8 +120,16 @@ _NOISE_PATTERNS = (
     "vibration stars", "warhammer", "games workshop", "funko", "nendoroid",
     "figma", "pop up parade", "expansion parts", "expansion set", "option parts",
     "effect parts", "effect set", "builders parts", "manipulators", "hdm-", "lotecito",
-    "改造パーツ", "3dプリント", "ガレージキット", "レジンキット",
+    "改造パーツ", "改造キット", "3dプリント", "ガレージキット", "レジンキット",
+    "互換品", "海外製", "海外他社製", "本体無し", "本体なし",
+    "武器セット", "拡張セット", "拡張パーツ", "ledユニット", "発光ユニット", "デカール",
 )
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def has_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(str(text or "")))
 
 _EDITION_GUARD_TOKENS = (
     "clear color", "solid clear", "mechanical clear", "special coating",
@@ -801,7 +809,14 @@ class MarketIndexService:
                     and str(r["condition"] or "") not in ("built", "junk_parts", "accessory_only"),
                 )
                 for r in conn.execute(
-                    "SELECT store_slug, external_id, identified_name, identified_grade, is_authentic_official, condition FROM listing_identities WHERE identified_name != ''"
+                    """
+                    SELECT store_slug, external_id, identified_name, identified_grade, is_authentic_official, condition
+                    FROM listing_identities
+                    WHERE identified_name != ''
+                       OR is_authentic_official = 0
+                       OR condition IN ('built', 'junk_parts', 'accessory_only')
+                    ORDER BY updated_at ASC
+                    """
                 ).fetchall()
             }
             rows = conn.execute(
@@ -819,8 +834,11 @@ class MarketIndexService:
                 title_str = str(r["title"] or "")
                 ident = ident_map.get((str(r["store_slug"]), str(r["external_id"])))
                 if ident:
-                    new_ck, _, new_grade, new_scale = canonicalize_title(ident[0], grade_hint=ident[1])
-                    new_name = ident[0]
+                    if ident[0]:
+                        new_ck, clean_disp, new_grade, new_scale = canonicalize_title(ident[0], grade_hint=ident[1])
+                        new_name = wl_keys.get(new_ck) or (clean_disp if not has_cjk(clean_disp) else ident[0])
+                    else:
+                        new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
                     new_valid = int(ident[2] and (not is_accessory_or_tool(title_str)) and (not detect_multipack(title_str)))
                 else:
                     new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
@@ -903,7 +921,9 @@ class MarketIndexService:
                 }
                 groups[ck] = g
 
-            # Preferir nombre limpio más descriptivo o imagen si faltaba
+            # Preferir siempre un nombre limpio sin caracteres japoneses (CJK) si alguna oferta del grupo lo tiene
+            if has_cjk(g["name"]) and r["canonical_name"] and not has_cjk(r["canonical_name"]):
+                g["name"] = r["canonical_name"]
             if not g["image_url"] and r["image_url"]:
                 g["image_url"] = r["image_url"]
             if g["grade"] == "OTHER" and r["grade"] and r["grade"] != "OTHER":

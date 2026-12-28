@@ -1098,7 +1098,13 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     @app.post("/api/market/backfill")
     async def api_market_backfill():
-        return scanner.market_index.backfill_from_caches()
+        res = scanner.market_index.backfill_from_caches()
+        clf = AIClassifier(db, env_api_key=cfg.env_gemini_api_key)
+        tr = await clf.translate_japanese_market_offers_async(max_batches=12, batch_size=35)
+        if tr.get("translated") or tr.get("invalidated"):
+            scanner.market_index.recanonicalize_all()
+        res.update(tr)
+        return res
 
     @app.post("/api/landed/simulate")
     async def simulate_landed(req: SimulateRequest):

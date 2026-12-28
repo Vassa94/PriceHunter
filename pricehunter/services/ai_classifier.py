@@ -192,6 +192,17 @@ class BoxVisionVerdict(BaseModel):
     g: str = Field(default="", description="Grado/línea real visible en la caja (HG|RG|MG|PG|SD|FM|EG|30MM|OTHER) o vacío.")
 
 
+class MarketTranslationItem(BaseModel):
+    i: int = Field(description="Índice del título enviado.")
+    n: str = Field(default="", description="Nombre estándar del model kit en español/internacional SIN caracteres japoneses (ej. 'HG 1/144 Geara Doga (Rezin Schnyder Custom)'). Vacío si ok=false.")
+    g: str = Field(default="OTHER", description="Grado: HG|RG|MG|PG|EG|SD|FM|MGEX|MGSD|30MM|OTHER.")
+    ok: bool = Field(default=True, description="True si es model kit individual oficial sin armar. False si es bootleg/compatible, pack de 2+ kits, arma/LED/decal/accesorio o figura armada.")
+
+
+class MarketTranslationBatchResponse(BaseModel):
+    items: list[MarketTranslationItem] = Field(default_factory=list)
+
+
 def compute_listing_hash(kit_id: int, store_slug: str, listing: RawListing) -> str:
     raw = f"{kit_id}|{store_slug}|{listing.external_id}|{listing.title.strip().lower()}|{listing.seller_name.strip().lower()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
@@ -1176,3 +1187,150 @@ class AIClassifier:
         except Exception as exc:
             logger.warning("Error parseando respuesta compacta Gemini: %s", exc)
             return {}, {}, {}, "heuristic_fallback"
+
+    async def translate_japanese_market_offers_async(
+        self,
+        *,
+        max_batches: int = 8,
+        batch_size: int = 35,
+    ) -> dict[str, int]:
+        """Traduce por lotes (cacheado permanente en listing_identities) los títulos japoneses de market_offers."""
+        return await asyncio.to_thread(
+            self.translate_japanese_market_offers,
+            max_batches=max_batches,
+            batch_size=batch_size,
+        )
+
+    def translate_japanese_market_offers(
+        self,
+        *,
+        max_batches: int = 8,
+        batch_size: int = 35,
+    ) -> dict[str, int]:
+        """Traduce títulos CJK de Mercado Global a nombres estándar en español/internacional y descarta bootlegs/lotes."""
+        cjk_re = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+        cfg = self._get_ai_config()
+        if not self._can_call_ai(cfg):
+            return {"translated": 0, "invalidated": 0, "ai_calls": 0, "remaining_jp": 0}
+
+        with self.db.connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT o.id, o.external_id, o.title, o.canonical_name, o.canonical_key,
+                           o.seller_name, o.url, o.price_original, o.currency, s.slug AS store_slug
+                    FROM market_offers o
+                    JOIN stores s ON s.id = o.store_id
+                    WHERE o.is_valid = 1
+                    ORDER BY o.in_stock DESC, o.last_seen_at DESC
+                    """
+                ).fetchall()
+            ]
+            existing_idents = {
+                (str(r["store_slug"]), str(r["external_id"])): str(r["identified_name"] or "")
+                for r in conn.execute(
+                    "SELECT store_slug, external_id, identified_name FROM listing_identities"
+                ).fetchall()
+            }
+
+        pending_by_title: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            if not (cjk_re.search(str(r["canonical_name"] or "")) or cjk_re.search(str(r["canonical_key"] or ""))):
+                continue
+            prev_name = existing_idents.get((str(r["store_slug"]), str(r["external_id"])))
+            if prev_name is not None and (prev_name == "" or not cjk_re.search(prev_name)):
+                continue
+            title_clean = " ".join(str(r["title"] or "").strip().split())
+            if not title_clean:
+                continue
+            pending_by_title.setdefault(title_clean, []).append(r)
+
+        unique_titles = list(pending_by_title.keys())
+        if not unique_titles:
+            return {"translated": 0, "invalidated": 0, "ai_calls": 0, "remaining_jp": 0}
+
+        translated = 0
+        invalidated = 0
+        calls_here = 0
+        processed_titles = 0
+
+        for start in range(0, min(len(unique_titles), max_batches * batch_size), batch_size):
+            if not self._can_call_ai(cfg):
+                break
+            chunk_titles = unique_titles[start : start + batch_size]
+            compact_in = [{"i": idx, "t": t[:110]} for idx, t in enumerate(chunk_titles)]
+            prompt = (
+                "Traducí y estandarizá estos títulos japoneses de model kits (Gunpla/mecha) al nombre oficial internacional/español.\n"
+                "REGLAS ESTRICTAS:\n"
+                "1. Formato de 'n': '[GRADO] [ESCALA] [Nombre del Mobile Suit/Mecha y variante]' (ej: 'HG 1/144 Geara Doga (Rezin Schnyder Custom)', "
+                "'HG 1/144 Döven Wolf (Unicorn Ver.)', 'HG 1/144 Graze (Estándar / Comandante)', 'HG 1/144 Dom Trooper', 'HG 1/144 Immortal Justice Gundam').\n"
+                "2. Traducí modificadores japoneses al español/internacional: 専用機→Custom, 指揮官機→Comandante, 一般機→Estándar, 重装備仕様→Armamento Pesado, "
+                "改修型→Rebuild, クリアカラー→(Clear Color), プレミアムバンダイ限定→(P-Bandai), ガンダムベース限定→(Gundam Base Limited), ゴールドコーティング→(Gold Coating).\n"
+                "3. PROHIBIDO dejar caracteres japoneses (hiragana, katakana o kanji) en 'n'.\n"
+                "4. Poné ok=false y n='' si el listado es: bootleg/compatible (互換品, 海外製, 海外他社製), lote/pack de 2 o más kits juntos (＆ con 2 kits distintos, 2点セット, 2個セット), "
+                "solo armas/expansión/LED/decal/piezas sin el kit (武器セット, 拡張セット, LEDユニット, 本体無し), o figura armada/junk.\n"
+                f"Items:{json.dumps(compact_in, ensure_ascii=False, separators=(',', ':'))}"
+            )
+            text, model_used = self._invoke_with_fallback(
+                prompt,
+                MarketTranslationBatchResponse.model_json_schema(),
+                cfg,
+            )
+            calls_here += 1
+            processed_titles += len(chunk_titles)
+            if not text:
+                break
+            try:
+                parsed = MarketTranslationBatchResponse.model_validate_json(text)
+            except Exception as exc:
+                logger.warning("Error parseando traducción batch de Mercado Global: %s", exc)
+                continue
+
+            for item in parsed.items:
+                if item.i < 0 or item.i >= len(chunk_titles):
+                    continue
+                raw_title = chunk_titles[item.i]
+                clean_n = " ".join((item.n or "").strip().split())
+                clean_g = (item.g or "OTHER").strip().upper()
+                # Rechazar si Gemini dejó caracteres japoneses sin traducir
+                if item.ok and (not clean_n or cjk_re.search(clean_n)):
+                    continue
+                for offer in pending_by_title.get(raw_title, []):
+                    pseudo_listing = RawListing(
+                        external_id=str(offer["external_id"]),
+                        url=str(offer["url"] or ""),
+                        title=str(offer["title"] or ""),
+                        price_original=float(offer["price_original"] or 1.0),
+                        currency=str(offer["currency"] or "JPY"),
+                        seller_name=str(offer["seller_name"] or ""),
+                    )
+                    self._save_identity(
+                        str(offer["store_slug"]),
+                        pseudo_listing,
+                        identified_name=clean_n if item.ok else "",
+                        identified_grade=clean_g if item.ok else "",
+                        is_authentic=bool(item.ok),
+                        condition="new_unbuilt" if item.ok else "accessory_only",
+                        seller_type="unknown",
+                        source=f"market_jp_translate:{model_used}",
+                    )
+                    if item.ok:
+                        translated += 1
+                    else:
+                        invalidated += 1
+
+        remaining = max(0, len(unique_titles) - processed_titles)
+        logger.info(
+            "Traducción JP Mercado Global: %d traducidos, %d descartados (lotes/bootlegs/accesorios), %d llamadas IA, %d pendientes",
+            translated,
+            invalidated,
+            calls_here,
+            remaining,
+        )
+        return {
+            "translated": translated,
+            "invalidated": invalidated,
+            "ai_calls": calls_here,
+            "remaining_jp": remaining,
+        }
