@@ -151,15 +151,20 @@ const shortStoreName = (name) => {
   if (!name) return "";
   return String(name)
     .replace(/\s*\(Directo[^)]*\)/gi, "")
+    .replace(/\s*\(Compra Ya[^)]*\)/gi, "")
+    .replace(/\s*\(Proxy[^)]*\)/gi, "")
     .replace(/\s*\(Tiendanube[^)]*\)/gi, "")
     .replace(/\s*\(WooCommerce[^)]*\)/gi, "")
     .replace(/\s*\(gunpla\.com\.ar\)/gi, "")
     .replace(/\s*\(HLJ[^)]*\)/gi, "")
+    .replace(/Yahoo!\s*Auctions\s*\/\s*JDirect\s*JP/gi, "Yahoo! Auctions JP")
+    .replace(/Mandarake Japan/gi, "Mandarake JP")
     .replace(/Amazon Japan/gi, "Amazon JP")
     .replace(/Solaris Japan/gi, "Solaris JP")
     .replace(/HobbyLink Japan/gi, "HLJ")
     .replace(/Gundam Store Argentina/gi, "Gundam Store AR")
     .replace(/Mercado Libre Argentina/gi, "Mercado Libre AR")
+    .replace(/Shibuya Comic Store/gi, "Shibuya Comic")
     .trim();
 };
 
@@ -1250,10 +1255,13 @@ function renderMarketRows() {
           <div class="kit-title">${escapeHtml(m.name)}${wlTag}</div>
           <div class="kit-meta">Clave: <code>${safeKey}</code> · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
         </td>
-        <td><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
-        <td class="r">${arCell}</td>
-        <td class="r">${jpCell}</td>
-        <td><span class="badge badge-muted">${m.stores_count} ${m.stores_count === 1 ? "tienda" : "tiendas"}</span> <span class="kit-meta">(${m.in_stock_count} stock)</span></td>
+        <td class="market-cov-cell"><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
+        <td class="r market-price-cell">${arCell}</td>
+        <td class="r market-price-cell">${jpCell}</td>
+        <td class="market-cov-cell">
+          <span class="badge badge-muted">${m.stores_count} ${m.stores_count === 1 ? "tienda" : "tiendas"}</span>
+          <div class="kit-meta">${m.in_stock_count} en stock</div>
+        </td>
         <td class="r">
           <div class="row-actions">
             <button type="button" class="btn btn-sm" onclick="openMarketHistory(decodeURIComponent('${encKey}'))"><i data-lucide="line-chart" class="ic" aria-hidden="true"></i><span>Historial</span></button>

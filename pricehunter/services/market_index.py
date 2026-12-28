@@ -90,7 +90,7 @@ _FILLER_TOKENS = {
     "sentinel", "good", "smile", "kotobukiya", "tamiya", "hasegawa", "aoshima",
     "plaiobot", "moderoid", "hmm", "no", "num", "n",
     # Romanización japonesa de subtítulos de series (Solaris JP) y relleno ES
-    "kidou", "senshi", "shin", "shinseiki", "senki", "suisei", "majo",
+    "kidou", "senshi", "butouden", "shin", "shinseiki", "senki", "suisei", "majo",
     "tekketsu", "orphans", "naka", "pocket", "sensou", "accion",
 }
 
@@ -178,7 +178,7 @@ _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?:^|\s)(?:#|no\.?\s*)\d{1,3}\b\s*[-–:|]?", re.I), " "),
     (re.compile(r"(?<!p-)\b(?:bandai\s+spirits|bandai\s+namco|bandai\s+hobby|bandai)\b", re.I), " "),
     (re.compile(r"\b(?:mobile\s+suit\s+gundam|mobile\s+suit)\b", re.I), " "),
-    (re.compile(r"\b(?:shin\s+)?kidou\s+(?:senshi|senki|shinseiki)\s+gundam\b", re.I), " "),
+    (re.compile(r"\b(?:shin\s+)?kidou\s+(?:senshi|senki|shinseiki|butouden)\s+(?:g\s+)?gundam\b", re.I), " "),
     (re.compile(r"\b(?:suisei\s+no\s+majo|tekketsu\s+no\s+orphans|pocket\s+no\s+naka\s+no\s+sensou)\b", re.I), " "),
     (re.compile(r"\b(?:figura\s+de\s+acci[oó]n|de\s+acci[oó]n)\b", re.I), " "),
     (re.compile(r"\b(?:the\s+)?witch\s+from\s+mercury\b", re.I), " "),
@@ -397,14 +397,26 @@ def canonicalize_title(title: str, *, grade_hint: str = "") -> tuple[str, str, s
 
     # Si no quedaron tokens latinos (ej. título 100% en japonés sin identidad previa), usar tokens JP limpios
     if not kept:
-        jp_chunks = re.findall(r"[\u3040-\u30ff\u4e00-\u9fffー]+", raw)
-        jp_stop = {"ガンプラ", "ガンダム", "バンダイ", "プラモデル", "未組立", "新品", "未開封", "機動戦士"}
+        clean_jp = re.sub(
+            r"【[^】]{1,20}】|送料無料|即決|新品未開封品?|新品未組立品?|新品未使用|未組立品?|未開封|ガンプラ|プラモデル|バンダイスピリッツ|バンダイナムコ|機動戦士ガンダム",
+            " ",
+            raw,
+        )
+        clean_jp = re.sub(r"(?:^|\s)(?:新品|バンダイ|ガンダム)(?=\s|$)", " ", clean_jp)
+        clean_jp = re.sub(r"\s{2,}", " ", clean_jp).strip(" -–—,:;·|/")
+        jp_chunks = re.findall(r"[\u3040-\u30ff\u4e00-\u9fffー]+", clean_jp or raw)
+        jp_stop = {
+            "ガンプラ", "ガンダム", "バンダイ", "バンダイナムコ", "バンダイスピリッツ",
+            "プラモデル", "プラモ", "未組立", "未組立品", "新品", "未開封", "新品未開封",
+            "新品未組立", "新品未使用", "機動戦士", "機動戦士ガンダム", "送料無料", "即決",
+            "中古", "訳あり", "スケール",
+        }
         jp_clean = sorted({c for c in jp_chunks if len(c) >= 2 and c not in jp_stop})
         if jp_clean:
             key = f"{grade.lower()}|jp|{'|'.join(jp_clean[:4])}"
-            return key, raw[:120], grade, scale
+            return key, (clean_jp or raw)[:120], grade, scale
         fallback = re.sub(r"[^a-z0-9]+", "-", _strip_accents(raw).lower()).strip("-")[:60] or "unknown"
-        return f"{grade.lower()}|{fallback}", raw[:120], grade, scale
+        return f"{grade.lower()}|{fallback}", (clean_jp or raw)[:120], grade, scale
 
     # En suits de Wing donde el único molde MG/RG/PG es diseño EW (Epyon, Deathscythe, Tallgeese, etc.),
     # quitar el token redundante "ew" para que "MG Gundam Epyon EW Ver." y "MG Gundam Epyon" se fusionen en una sola fila.

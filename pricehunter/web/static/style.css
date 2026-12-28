@@ -722,6 +722,23 @@ html, body {
 
 .kit-title { font-weight: 700; color: var(--text); }
 .kit-meta { font-size: 0.75rem; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.kit-meta code {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+.market-table td:first-child {
+  max-width: 360px;
+}
+.market-table .kit-title {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.market-table .market-price-cell,
+.market-table .market-cov-cell {
+  white-space: nowrap;
+}
 .price-primary {
   font-family: var(--font-mono);
   font-weight: 700;
