@@ -83,7 +83,12 @@ class AlertEngine:
             if msrp_candidates:
                 msrp_candidates.sort(key=lambda x: x["price_ars_landed"])
                 best_price = msrp_candidates[0]["price_ars_landed"]
+                seen_stores: set[int] = set()
                 for item in [x for x in msrp_candidates if x["price_ars_landed"] <= best_price * 1.005]:
+                    st_id = int(item["store_id"])
+                    if st_id in seen_stores:
+                        continue
+                    seen_stores.add(st_id)
                     disc_pct = round((1.0 - item["price_original"] / msrp_jpy) * 100.0, 1)
                     ref_ars = item["price_ars_base"] * (msrp_jpy / item["price_original"])
                     summary = (
@@ -103,6 +108,7 @@ class AlertEngine:
                         reference_ars=ref_ars,
                         savings_pct=disc_pct,
                         rules=rules,
+                        dedup_key_override=f"msrp_drop:{kit_d['id']}:{st_id}",
                     )
                     if alert:
                         created_alerts.append(alert)
@@ -124,7 +130,12 @@ class AlertEngine:
             if arb_candidates:
                 arb_candidates.sort(key=lambda t: t[0]["price_ars_landed"])
                 best_price = arb_candidates[0][0]["price_ars_landed"]
+                seen_arb_stores: set[int] = set()
                 for item, other_med, disc_pct in [t for t in arb_candidates if t[0]["price_ars_landed"] <= best_price * 1.005]:
+                    st_id = int(item["store_id"])
+                    if st_id in seen_arb_stores:
+                        continue
+                    seen_arb_stores.add(st_id)
                     ref_ars = item["price_ars_base"] * (other_med / item["price_original"])
                     summary = (
                         f"Arbitraje JP en {_seller_label(item['store_name'], item['seller_name'])}: "
@@ -141,6 +152,7 @@ class AlertEngine:
                         reference_ars=ref_ars,
                         savings_pct=disc_pct,
                         rules=rules,
+                        dedup_key_override=f"jp_arbitrage:{kit_d['id']}:{st_id}",
                     )
                     if alert:
                         created_alerts.append(alert)

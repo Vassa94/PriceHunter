@@ -1750,6 +1750,33 @@ def test_market_japanese_translation_and_noise_filter(tmp_path: Path):
         res2 = clf.translate_japanese_market_offers(max_batches=2, batch_size=35)
     assert res2["ai_calls"] == 0
 
+    # 3. Sub-grados HG (HGAGE, HGI-BO, HGRC, HGGB), filtro de libros 'Gundam Weapons' y caducidad 72h
+    from pricehunter.services.market_index import canonicalize_title
+
+    for title_sample in (
+        "Age AGE-1 Gundam AGE-1 Normal HGAGE",
+        "ASW-G-08 Gundam Barbatos Lupus Rex HGI-BO",
+        "Gundam Reconguista in G G-Lucifer HGRC",
+        "GPB-04B Beargguy HGGB",
+    ):
+        ck, cname, gr, sc = canonicalize_title(title_sample)
+        assert gr == "HG", f"{title_sample} -> {gr}"
+        assert sc == "1/144"
+        assert "hgage" not in ck and "hgi-bo" not in ck and "hgrc" not in ck and "hggb" not in ck
+    assert is_accessory_or_tool("Gundam Weapons Char's Counter Attack")
+
+    # Simular oferta vieja (>72h) en la misma tienda con otra oferta fresca -> recanonicalize_all la marca in_stock=0
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE market_offers SET last_seen_at = '2026-12-20T00:00:00+00:00', in_stock = 1 WHERE external_id = 'ya1'"
+        )
+    idx.recanonicalize_all()
+    with db.connect() as conn:
+        st_old = conn.execute("SELECT in_stock FROM market_offers WHERE external_id = 'ya1'").fetchone()["in_stock"]
+        st_new = conn.execute("SELECT in_stock FROM market_offers WHERE external_id = 'ya2'").fetchone()["in_stock"]
+    assert st_old == 0
+    assert st_new == 1
+
 
 
 

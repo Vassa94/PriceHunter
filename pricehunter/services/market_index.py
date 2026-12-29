@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pricehunter.connectors.ar_stores import MercadoLibreARConnector
@@ -26,7 +27,7 @@ _GRADE_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "HG",
         "1/144",
         re.compile(
-            r"\b(?:hguc|hgce|hgcc|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade)\b",
+            r"\b(?:hguc|hgce|hgcc|hgac|hgi-?bo|hgage|hgrc|hggb|hgpg|hgbc|hgseed|hg00|hgtwfm|hgwfm|hgbf|hgbd(?::r)?|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade)\b",
             re.I,
         ),
     ),
@@ -81,8 +82,8 @@ _FILLER_TOKENS = {
     "estandar", "standard", "edicion", "edition", "exclusiva", "exclusivo",
     "exclusive", "limited", "limitada", "limitado", "molde", "moderno", "revive",
     "3l", "notation", "indicated", "0083", "uc", "nt",
-    "hg", "hguc", "hgce", "hgcc", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd",
-    "hgbdr", "hggq", "hgfc", "hgaw", "rg", "mg", "mgex", "mgsd", "pg", "pgu",
+    "hg", "hguc", "hgce", "hgcc", "hgac", "hgibo", "hgi-bo", "hgage", "hgrc", "hggb", "hgpg", "hgbc",
+    "hgseed", "hg00", "hgtwfm", "hgwfm", "hgbf", "hgbd", "hgbdr", "hggq", "hgfc", "hgaw", "rg", "mg", "mgex", "mgsd", "pg", "pgu",
     "sd", "sdex", "sdcs", "eg", "fg", "fm", "re", "high", "real", "master",
     "perfect", "entry", "first", "full", "mechanics", "grade", "super", "deformed",
     "1/144", "1/100", "1/60", "1/72", "1:144", "1:100", "1:60", "144", "100", "60",
@@ -120,6 +121,7 @@ _NOISE_PATTERNS = (
     "vibration stars", "warhammer", "games workshop", "funko", "nendoroid",
     "figma", "pop up parade", "expansion parts", "expansion set", "option parts",
     "effect parts", "effect set", "builders parts", "manipulators", "hdm-", "lotecito",
+    "gundam weapons", "hobby japan", "model graphix",
     "改造パーツ", "改造キット", "3dプリント", "ガレージキット", "レジンキット",
     "互換品", "海外製", "海外他社製", "本体無し", "本体なし",
     "武器セット", "拡張セット", "拡張パーツ", "ledユニット", "発光ユニット", "デカール",
@@ -202,7 +204,7 @@ _DISPLAY_NOISE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b1\s*[:/]\s*(?:144|100|60|72|48)\b", re.I), " "),
     (
         re.compile(
-            r"\b(?:hguc|hgce|hgac|hgibo|hgtwfm|hgwfm|hgbf|hgbd|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade|"
+            r"\b(?:hguc|hgce|hgcc|hgac|hgi-?bo|hgage|hgrc|hggb|hgpg|hgbc|hgseed|hg00|hgtwfm|hgwfm|hgbf|hgbd(?::r)?|hgbdr|hggq|hgfc|hgaw|hgx|hg|high\s+grade|"
             r"rg|real\s+grade|mgex|mgsd|mg|master\s+grade|pgu|pg|perfect\s+grade|"
             r"full\s+mechanics|fm|entry\s+grade|eg|first\s+grade|fg|sdex|sdcs|sdw|sd)\b",
             re.I,
@@ -237,7 +239,11 @@ def extract_grade_and_scale(title: str) -> tuple[str, str]:
     # y sub-grados específicos (HGUC/HGCE/MGEX/MGSD) sobre siglas genéricas sueltas.
     chosen_grade, chosen_scale = matches[0][0], matches[0][1]
     if len(matches) > 1:
-        specific_subgrades = {"hguc", "hgce", "hgac", "hgibo", "hgtwfm", "hgwfm", "hgbf", "hgbd", "hgbdr", "hggq", "mgex", "mgsd", "sdcs", "sdex", "pgu"}
+        specific_subgrades = {
+            "hguc", "hgce", "hgcc", "hgac", "hgibo", "hgi-bo", "hgage", "hgrc", "hggb",
+            "hgpg", "hgbc", "hgseed", "hg00", "hgtwfm", "hgwfm", "hgbf", "hgbd", "hgbd:r",
+            "hgbdr", "hggq", "mgex", "mgsd", "sdcs", "sdex", "pgu",
+        }
 
         def _rank(item: tuple[str, str, str]) -> tuple[int, int]:
             g_c, d_sc, tok = item
@@ -694,12 +700,19 @@ class MarketIndexService:
                         )
                         snapshots += 1
 
-            # Si fue un catálogo completo (ej. Gemu / WooCommerce / Gunpla AR), marcar faltantes como sin stock
+            # Si fue un catálogo completo (ej. Gemu / WooCommerce / Gunpla AR), marcar faltantes como sin stock.
+            # Si fue barrido parcial (ej. ML / Mandarake / Solaris), caducar ofertas no vistas hace >72h.
             if is_complete_catalog and seen_ext_ids:
                 placeholders = ",".join("?" for _ in seen_ext_ids)
                 conn.execute(
                     f"UPDATE market_offers SET in_stock = 0 WHERE store_id = ? AND in_stock = 1 AND external_id NOT IN ({placeholders})",
                     [store_id, *seen_ext_ids],
+                )
+            elif not is_complete_catalog and seen_ext_ids:
+                cutoff = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+                conn.execute(
+                    "UPDATE market_offers SET in_stock = 0 WHERE store_id = ? AND in_stock = 1 AND last_seen_at < ?",
+                    (store_id, cutoff),
                 )
 
         return {"upserted": upserted, "snapshots": snapshots}
@@ -866,6 +879,24 @@ class MarketIndexService:
                         (new_ck, int(r["id"])),
                     )
                     updated += 1
+
+            # Caducar ofertas viejas (>72h sin reaparecer) de tiendas que SÍ escanearon en las últimas 72h
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+            cur_exp = conn.execute(
+                """
+                UPDATE market_offers
+                SET in_stock = 0
+                WHERE in_stock = 1
+                  AND last_seen_at < ?
+                  AND EXISTS (
+                      SELECT 1 FROM market_offers newer
+                      WHERE newer.store_id = market_offers.store_id
+                        AND newer.last_seen_at >= ?
+                  )
+                """,
+                (cutoff, cutoff),
+            )
+            updated += cur_exp.rowcount
         return updated
 
     def list_grouped(
