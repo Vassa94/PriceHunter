@@ -2272,13 +2272,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (mktBackfill) {
     mktBackfill.addEventListener("click", async () => {
       mktBackfill.disabled = true;
-      toast("Sincronizando cachés y traduciendo títulos japoneses...");
       try {
         const res = await api("/api/market/backfill", { method: "POST" });
-        const trPart = (res.translated || res.invalidated)
-          ? ` · ${res.translated || 0} JP traducidos${res.invalidated ? `, ${res.invalidated} lotes/accesorios filtrados` : ""}`
-          : "";
-        toast(`Sincronizado: ${res.upserted} ofertas (${res.snapshots} registros nuevos)${trPart}`);
+        toast(`Sincronizado desde caché: ${res.upserted} ofertas (${res.snapshots} registros nuevos)`);
         await loadMarket();
       } finally {
         mktBackfill.disabled = false;
