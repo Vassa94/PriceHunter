@@ -53,7 +53,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "enabled": True,
         "provider": "google_ai_studio",
         "api_key": "",
-        "model": "gemini-4-hydrogen",
+        "model": "gemini-3.5-flash-lite",
         "batch_size": 25,
         "daily_call_limit": 200,
         "only_ambiguous_to_ai": True,
