@@ -1067,6 +1067,66 @@ function renderHistoryListingsTable() {
   }
 }
 
+function setHistoryModalHeaders(mode) {
+  const thLanded = document.querySelector('th[data-sort-table="history"][data-sort-key="landed"]');
+  const thStatus = document.querySelector('th[data-sort-table="history"][data-sort-key="status"]');
+  if (thLanded) thLanded.textContent = mode === "market" ? "Precio Ant." : "Landed (ARS)";
+  if (thStatus) thStatus.textContent = mode === "market" ? "Estado" : "Validación IA";
+}
+
+function focusHistoryListingRow(snap) {
+  if (!snap) return;
+  const tbody = document.getElementById("kit-listings-tbody");
+  if (!tbody) return;
+  const targetId = snap.listing_id ?? snap.offer_id;
+  let row = targetId ? tbody.querySelector(`tr[data-listing-id="${targetId}"]`) : null;
+  if (!row && snap.store_name) {
+    row = Array.from(tbody.querySelectorAll("tr[data-store-name]")).find(
+      (tr) => tr.dataset.storeName === snap.store_name
+    );
+  }
+  if (!row && snap.store_region) {
+    row = tbody.querySelector(`tr[data-region="${snap.store_region}"]`);
+  }
+  if (row) {
+    if (row.classList.contains("hidden") && cachedHistoryContext?.mode === "kit") {
+      cachedHistoryContext.discardedExpanded = true;
+      renderHistoryListingsTable();
+      row = targetId ? tbody.querySelector(`tr[data-listing-id="${targetId}"]`) : row;
+    }
+    if (!row) return;
+    tbody.querySelectorAll("tr.row-highlight").forEach((r) => r.classList.remove("row-highlight"));
+    row.scrollIntoView({ behavior: "smooth", block: "center" });
+    void row.offsetWidth;
+    row.classList.add("row-highlight");
+    setTimeout(() => row.classList.remove("row-highlight"), 2400);
+    if (targetId && Number(row.dataset.listingId) !== Number(targetId)) {
+      toast(`Registro histórico de ${shortStoreName(snap.store_name)} (${fmtOrig(snap.price_original, snap.currency)}). Mostrando publicación vigente.`);
+    }
+  } else {
+    toast(`Histórico (ya sin stock): ${shortStoreName(snap.store_name)} · ${fmtOrig(snap.price_original, snap.currency)}`);
+  }
+}
+
+function clusterSnapshotsByWindow(snaps, windowMs = 300000) {
+  const ordered = [...snaps]
+    .map((s) => ({ snap: s, ts: Date.parse(s.captured_at || "") }))
+    .filter((x) => !Number.isNaN(x.ts))
+    .sort((a, b) => a.ts - b.ts);
+  const buckets = [];
+  for (const item of ordered) {
+    const last = buckets[buckets.length - 1];
+    if (!last || item.ts - last.endTs > windowMs) {
+      buckets.push({ startTs: item.ts, endTs: item.ts, lastCapturedAt: item.snap.captured_at, items: [item.snap] });
+    } else {
+      last.endTs = item.ts;
+      last.lastCapturedAt = item.snap.captured_at;
+      last.items.push(item.snap);
+    }
+  }
+  return buckets;
+}
+
 window.openKitHistory = async (kitId) => {
   const data = await api(`/api/kits/${kitId}/history`);
   const modal = document.getElementById("modal-history");
@@ -1080,10 +1140,10 @@ window.openKitHistory = async (kitId) => {
       <a class="btn btn-sm" href="https://listado.mercadolibre.com.ar/${mlSlug}" target="_blank" rel="noopener">ML AR ↗</a>
     </span>`;
 
-  const tbody = document.getElementById("kit-listings-tbody");
   const validList = (data.listings || []).filter((l) => l.is_valid_match && l.is_authentic_bandai !== 0);
   const discardedList = (data.listings || []).filter((l) => !l.is_valid_match || l.is_authentic_bandai === 0);
   cachedHistoryContext = { mode: "kit", validList, discardedList, discardedExpanded: false };
+  setHistoryModalHeaders("kit");
   tableSortState.history = { key: "landed", dir: "asc" };
   syncSortHeaders("history");
   renderHistoryListingsTable();
@@ -1093,14 +1153,13 @@ window.openKitHistory = async (kitId) => {
   if (typeof Chart !== "undefined") {
     const ctx = document.getElementById("kit-history-chart").getContext("2d");
     if (historyChart) historyChart.destroy();
-    const jpPts = data.snapshots.filter((s) => s.store_region === "JP");
-    const arPts = data.snapshots.filter((s) => s.store_region === "AR");
-    const labels = [...new Set(data.snapshots.map((s) => fmtLocalTime(s.captured_at).slice(0, 17)))];
-    const mapSeriesWithMeta = (pts, field) => {
+    const buckets = clusterSnapshotsByWindow(data.snapshots || [], 300000);
+    const labels = buckets.map((b) => fmtLocalTime(b.lastCapturedAt).slice(0, 17));
+    const mapSeriesWithMeta = (region, field) => {
       const values = [];
       const meta = [];
-      for (const lbl of labels) {
-        const match = pts.filter((p) => fmtLocalTime(p.captured_at).slice(0, 17) === lbl);
+      for (const b of buckets) {
+        const match = b.items.filter((p) => p.store_region === region && (p.in_stock === undefined || p.in_stock));
         if (!match.length) {
           values.push(null);
           meta.push(null);
@@ -1113,35 +1172,9 @@ window.openKitHistory = async (kitId) => {
       return { values, meta };
     };
 
-    const jpLanded = mapSeriesWithMeta(jpPts, "price_ars_landed");
-    const jpBase = mapSeriesWithMeta(jpPts, "price_ars_base");
-    const arLocal = mapSeriesWithMeta(arPts, "price_ars_base");
-
-    const focusListingFromPoint = (snap) => {
-      if (!snap) return;
-      let row = snap.listing_id ? tbody.querySelector(`tr[data-listing-id="${snap.listing_id}"]`) : null;
-      if (!row && snap.store_name) {
-        row = Array.from(tbody.querySelectorAll("tr[data-store-name]")).find(
-          (tr) => tr.dataset.storeName === snap.store_name
-        );
-      }
-      if (!row && snap.store_region) {
-        row = tbody.querySelector(`tr[data-region="${snap.store_region}"]`);
-      }
-      if (row) {
-        tbody.querySelectorAll("tr.row-highlight").forEach((r) => r.classList.remove("row-highlight"));
-        row.scrollIntoView({ behavior: "smooth", block: "center" });
-        // Forzar reinicio de animación si se cliquea el mismo punto dos veces
-        void row.offsetWidth;
-        row.classList.add("row-highlight");
-        setTimeout(() => row.classList.remove("row-highlight"), 2400);
-        if (snap.listing_id && Number(row.dataset.listingId) !== Number(snap.listing_id)) {
-          toast(`Registro histórico de ${shortStoreName(snap.store_name)} (${fmtOrig(snap.price_original, snap.currency)}). Mostrando publicación vigente.`);
-        }
-      } else {
-        toast(`Histórico (ya sin stock): ${shortStoreName(snap.store_name)} · ${fmtOrig(snap.price_original, snap.currency)}`);
-      }
-    };
+    const jpLanded = mapSeriesWithMeta("JP", "price_ars_landed");
+    const jpBase = mapSeriesWithMeta("JP", "price_ars_base");
+    const arLocal = mapSeriesWithMeta("AR", "price_ars_base");
 
     historyChart = new Chart(ctx, {
       type: "line",
@@ -1165,7 +1198,7 @@ window.openKitHistory = async (kitId) => {
           if (!elements.length) return;
           const { datasetIndex, index } = elements[0];
           const snap = chart.data.datasets[datasetIndex]?._meta?.[index];
-          focusListingFromPoint(snap);
+          focusHistoryListingRow(snap);
         },
         plugins: {
           legend: { labels: { color: getComputedStyle(document.documentElement).getPropertyValue("--text").trim() || "#e6edf7" } },
@@ -1310,22 +1343,52 @@ window.openMarketHistory = async (canonicalKey) => {
   document.getElementById("kit-detail-title").innerHTML = `${escapeHtml(data.name)} <span class="badge badge-muted" style="margin-left:6px;">${escapeHtml(data.grade)} · BD Global</span>`;
 
   cachedHistoryContext = { mode: "market", offers: data.offers || [] };
+  setHistoryModalHeaders("market");
   tableSortState.history = { key: "base", dir: "asc" };
   syncSortHeaders("history");
   renderHistoryListingsTable();
 
-  modal.showModal();
+  if (!modal.open) modal.showModal();
 
   const ctx = document.getElementById("kit-history-chart");
   if (historyChart) historyChart.destroy();
   const hist = data.history || [];
   if (window.Chart && hist.length) {
-    const labels = [...new Set(hist.map((s) => fmtLocalTime(s.captured_at)))];
-    const buildSeries = (region) =>
-      labels.map((lbl) => {
-        const pts = hist.filter((s) => fmtLocalTime(s.captured_at) === lbl && s.store_region === region);
-        return pts.length ? Math.min(...pts.map((x) => x.price_ars_base)) : null;
-      });
+    // market_price_history guarda deltas (solo cuando cambia una tienda); arrastrar el último estado conocido
+    // de cada offer_id para calcular el verdadero mínimo de mercado AR/JP en cada instante.
+    const buckets = clusterSnapshotsByWindow(hist, 300000);
+    const labels = [];
+    const arValues = [];
+    const arMeta = [];
+    const jpValues = [];
+    const jpMeta = [];
+    const stateByOffer = new Map();
+
+    for (const b of buckets) {
+      for (const ev of b.items) {
+        const key = ev.offer_id != null ? `id:${ev.offer_id}` : `st:${ev.store_region}:${ev.store_name}`;
+        stateByOffer.set(key, ev);
+      }
+      const bestForRegion = (reg) => {
+        let winner = null;
+        for (const st of stateByOffer.values()) {
+          if (st.store_region !== reg) continue;
+          if (st.in_stock === 0 || st.in_stock === false) continue;
+          if (!winner || Number(st.price_ars_base) < Number(winner.price_ars_base)) {
+            winner = st;
+          }
+        }
+        return winner;
+      };
+      const bestAr = bestForRegion("AR");
+      const bestJp = bestForRegion("JP");
+      labels.push(fmtLocalTime(b.lastCapturedAt).slice(0, 17));
+      arValues.push(bestAr ? Number(bestAr.price_ars_base) : null);
+      arMeta.push(bestAr);
+      jpValues.push(bestJp ? Number(bestJp.price_ars_base) : null);
+      jpMeta.push(bestJp);
+    }
+
     const cs = getComputedStyle(document.documentElement);
     const txt = cs.getPropertyValue("--text").trim() || "#e6edf7";
     const mut = cs.getPropertyValue("--muted").trim() || "#93a4be";
@@ -1335,14 +1398,38 @@ window.openMarketHistory = async (canonicalKey) => {
       data: {
         labels,
         datasets: [
-          { label: "Mejor Local AR (Base ARS)", data: buildSeries("AR"), borderColor: "#38bdf8", pointRadius: 5, tension: 0.2, spanGaps: true },
-          { label: "Mejor Japón (Base ARS)", data: buildSeries("JP"), borderColor: "#22c55e", borderDash: [4, 4], pointRadius: 4, tension: 0.2, spanGaps: true },
+          { label: "Mejor Local AR (Base ARS)", data: arValues, _meta: arMeta, borderColor: "#38bdf8", pointRadius: 5, pointHoverRadius: 8, tension: 0.2, spanGaps: true },
+          { label: "Mejor Japón (Base ARS)", data: jpValues, _meta: jpMeta, borderColor: "#22c55e", borderDash: [4, 4], pointRadius: 4, pointHoverRadius: 7, tension: 0.2, spanGaps: true },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: txt } } },
+        interaction: { mode: "nearest", intersect: false, axis: "xy" },
+        onHover: (event, elements) => {
+          const canvas = event?.native?.target;
+          if (canvas) canvas.style.cursor = elements.length ? "pointer" : "default";
+        },
+        onClick: (_event, elements, chart) => {
+          if (!elements.length) return;
+          const { datasetIndex, index } = elements[0];
+          const snap = chart.data.datasets[datasetIndex]?._meta?.[index];
+          focusHistoryListingRow(snap);
+        },
+        plugins: {
+          legend: { labels: { color: txt } },
+          tooltip: {
+            callbacks: {
+              afterLabel: (ctxItem) => {
+                const snap = ctxItem.dataset?._meta?.[ctxItem.dataIndex];
+                if (!snap) return "";
+                const store = shortStoreName(snap.store_name || "");
+                const orig = fmtOrig(snap.price_original, snap.currency);
+                return `${store} (${orig}) · Clic para ver abajo`;
+              },
+            },
+          },
+        },
         scales: {
           x: { ticks: { color: mut }, grid: { color: grd } },
           y: { ticks: { color: mut }, grid: { color: grd } },

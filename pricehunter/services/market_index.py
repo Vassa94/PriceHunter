@@ -1018,7 +1018,7 @@ class MarketIndexService:
                     SELECT mo.*, s.name AS store_name, s.slug AS store_slug, s.region AS store_region
                     FROM market_offers mo
                     JOIN stores s ON s.id = mo.store_id
-                    WHERE mo.canonical_key = ? AND mo.is_valid = 1
+                    WHERE mo.canonical_key = ? AND mo.is_valid = 1 AND s.enabled = 1
                     ORDER BY mo.in_stock DESC, mo.price_ars_base ASC
                     """,
                     (canonical_key,),
@@ -1033,7 +1033,7 @@ class MarketIndexService:
                     FROM market_price_history h
                     JOIN stores s ON s.id = h.store_id
                     LEFT JOIN market_offers mo ON mo.id = h.offer_id
-                    WHERE h.canonical_key = ?
+                    WHERE h.canonical_key = ? AND s.enabled = 1 AND (mo.id IS NULL OR mo.is_valid = 1)
                     ORDER BY h.captured_at ASC LIMIT 300
                     """,
                     (canonical_key,),
