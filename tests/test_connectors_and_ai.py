@@ -1778,6 +1778,131 @@ def test_market_japanese_translation_and_noise_filter(tmp_path: Path):
     assert st_new == 1
 
 
+def test_bandai_master_catalog_linking_jan_enrichment_and_0_token_optimize(tmp_path: Path):
+    """Valida extracción JAN-13/partNo, catálogo maestro Bandai, enlazado 0-tokens y optimización sin IA."""
+    from pricehunter.services.bandai_msrp import extract_bandai_part_no, extract_jan_code, is_valid_ean13
+    from pricehunter.services.catalog_service import CatalogService
+    from pricehunter.services.market_index import MarketIndexService
+
+    # 1. Utilidades JAN-13 y Bandai partNo
+    assert is_valid_ean13("4573102653222")
+    assert not is_valid_ean13("4573102653229")
+    assert extract_jan_code("https://www.plazajapan.com/4573102616050/") == "4573102616050"
+    assert extract_jan_code("https://hadouken.com.ar/model-kit/80918-bandai-4573102691927.html") == "4573102691927"
+    assert extract_jan_code("https://www.hlj.com/1-144-scale-rg-sazabi-banh616050-up", "", "BANH616050") == "4573102616050"
+    assert extract_jan_code("", "", "BANS65024") == "4573102650245"
+    assert extract_bandai_part_no("Figura Gundam Mobile Suit - Gundam Epyon (2655094) - Bandai") == "2655094"
+
+    # 2. Ingesta del catálogo maestro (formato gunpla-db products.json)
+    db = Database(tmp_path / "catalog_master.db")
+    seed_initial_data(db)
+    cat = CatalogService(db)
+    res_ing = cat.ingest_products_payload(
+        [
+            {
+                "id": "1097",
+                "nameJp": "RG 1/144 ガンダムエピオン",
+                "nameEn": "RG 1/144 GUNDAM EPYON",
+                "partNo": "2655094",
+                "releaseDate": "2023-09-30",
+                "brand": "RG",
+                "series": "新機動戦記ガンダムW",
+            },
+            {
+                "id": "1882",
+                "nameJp": "HG 1/144 ザクII F型 ソラリ機 (復讐のレクイエム)",
+                "nameEn": "HG 1/144 ZAKU II F TYPE SOLARI (RFV)",
+                "partNo": "2725233",
+                "releaseDate": "2024-10-19",
+                "brand": "HG",
+                "series": "機動戦士ガンダム 復讐のレクイエム",
+            },
+            {
+                "id": "2938",
+                "nameJp": "MG 1/100 ガンダムヴィダール",
+                "nameEn": "MG 1/100 GUNDAM VIDAR",
+                "partNo": "2745391",
+                "releaseDate": "2025-03-22",
+                "brand": "MG",
+                "series": "機動戦士ガンダム 鉄血のオルフェンズ",
+            },
+        ]
+    )
+    assert res_ing["upserted"] == 3
+    assert cat.count() == 3
+
+    # 3. Enlazado automático 0-tokens en Mercado Global (partNo AR + JP katakana + enriquecimiento JAN)
+    with db.connect() as conn:
+        ar_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'gunpla_ar'").fetchone())
+        pj_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'plaza_japan'").fetchone())
+        ya_store = dict(conn.execute("SELECT * FROM stores WHERE slug = 'yahoo_auctions_jp'").fetchone())
+
+    idx = MarketIndexService(db)
+    # Oferta AR sin grado/escala pero con partNo 2725233 (Zaku II F Type Solari)
+    idx.ingest_store_items(
+        ar_store,
+        [
+            RawListing(
+                external_id="ar-solari",
+                title="Figura Bandai Gundam Zaku Solari (2725233)",
+                url="https://gunpla.com.ar/zaku-solari",
+                price_original=74000.0,
+                currency="ARS",
+                in_stock=True,
+            ),
+        ],
+    )
+    # Oferta JP en japonés puro en Yahoo Auctions + oferta Plaza Japan con JAN-13 en la URL
+    idx.ingest_store_items(
+        ya_store,
+        [
+            RawListing(
+                external_id="ya-solari",
+                title="HG 1/144 ザクII F型 ソラリ機 未組立 新品",
+                url="https://page.auctions.yahoo.co.jp/jp/auction/ya-solari",
+                price_original=2100.0,
+                currency="JPY",
+                in_stock=True,
+            ),
+        ],
+    )
+    idx.ingest_store_items(
+        pj_store,
+        [
+            RawListing(
+                external_id="pj-solari",
+                title="Bandai HG 1/144 Zaku II F Type Solari (RFV) Plastic Model",
+                url="https://www.plazajapan.com/4573102667021/",
+                price_original=2090.0,
+                currency="JPY",
+                in_stock=True,
+            ),
+        ],
+    )
+
+    grouped = idx.list_grouped(q="solari", only_in_stock=True, limit=20)
+    assert len(grouped["items"]) == 1
+    sol = grouped["items"][0]
+    assert sol["grade"] == "HG"
+    assert sol["stores_count"] == 3
+    assert sol["jan_code"] == "4573102667021"
+    assert sol["part_no"] == "2725233"
+    assert sol["mold_year"] == 2024
+    # Verificar que el catálogo maestro también quedó enriquecido automáticamente con el JAN-13
+    search_hits = cat.search("2725233")
+    assert len(search_hits) == 1
+    assert search_hits[0]["jan_code"] == "4573102667021"
+
+    # 4. optimize_search_queries resuelve desde el catálogo maestro Bandai con 0 tokens IA y katakana real
+    clf = AIClassifier(db)
+    plan, src = clf.optimize_search_queries("MG 1/100 Gundam Vidar")
+    assert src == "catalog_bandai"
+    assert plan.query_jp == "MG 1/100 ガンダムヴィダール"
+    assert plan.mold_year == 2025
+    assert plan.grade == "MG"
+
+
+
 
 
 

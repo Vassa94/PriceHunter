@@ -305,6 +305,28 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gunpla_catalog (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL UNIQUE,
+    part_no TEXT NOT NULL DEFAULT '',
+    jan_code TEXT NOT NULL DEFAULT '',
+    canonical_key TEXT NOT NULL DEFAULT '',
+    name_en TEXT NOT NULL,
+    name_jp TEXT NOT NULL DEFAULT '',
+    grade TEXT NOT NULL DEFAULT 'OTHER',
+    scale TEXT NOT NULL DEFAULT 'N/A',
+    mold_year INTEGER,
+    msrp_jpy INTEGER NOT NULL DEFAULT 0,
+    series TEXT NOT NULL DEFAULT '',
+    release_date TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_part_no ON gunpla_catalog(part_no);
+CREATE INDEX IF NOT EXISTS idx_catalog_jan ON gunpla_catalog(jan_code);
+CREATE INDEX IF NOT EXISTS idx_catalog_canonical ON gunpla_catalog(canonical_key);
+CREATE INDEX IF NOT EXISTS idx_catalog_name_jp ON gunpla_catalog(name_jp);
 """
 
 
@@ -337,12 +359,15 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Migración segura para bases existentes sin columna queries_ar
+            # Migración segura para bases existentes sin columna queries_ar / jan_code
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(kits)").fetchall()}
             if "queries_ar" not in cols:
                 conn.execute("ALTER TABLE kits ADD COLUMN queries_ar TEXT NOT NULL DEFAULT '[]'")
             if "jan_code" not in cols:
                 conn.execute("ALTER TABLE kits ADD COLUMN jan_code TEXT NOT NULL DEFAULT ''")
+            mo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(market_offers)").fetchall()}
+            if "jan_code" not in mo_cols:
+                conn.execute("ALTER TABLE market_offers ADD COLUMN jan_code TEXT NOT NULL DEFAULT ''")
             now = utcnow_iso()
             for key, default_val in DEFAULT_SETTINGS.items():
                 conn.execute(

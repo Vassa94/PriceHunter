@@ -16,10 +16,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{ version }}-19" />
-  <link rel="stylesheet" href="/static/style.css?v={{ version }}-26" />
+  <link rel="stylesheet" href="/static/style.css?v={{ version }}-27" />
   <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
-  <script src="/static/app.js?v={{ version }}-34" defer></script>
+  <script src="/static/app.js?v={{ version }}-35" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -649,11 +649,12 @@
     <form id="form-kit" class="form-grid">
       <h3 id="modal-kit-title">Agregar Model Kit</h3>
       <input type="hidden" name="id" />
-      <label>Nombre del Kit
+      <label>Nombre del Kit (o buscá por nombre / SKU / JAN en catálogo Bandai)
         <div style="display:flex; gap:6px;">
-          <input type="text" name="name" required placeholder="Ej: RG Hi-Nu Gundam" style="flex:1;" />
-          <button type="button" class="btn btn-sm btn-primary" id="btn-ai-optimize-kit" title="Usa 1 llamada IA (cacheada) para armar las mejores búsquedas en JP/EN/AR y traer MSRP Bandai">✨ Optimizar IA</button>
+          <input type="text" name="name" id="kit-name-input" required placeholder="Ej: RG Hi-Nu Gundam, MG Vidar, 2655094..." autocomplete="off" style="flex:1;" />
+          <button type="button" class="btn btn-sm btn-primary" id="btn-ai-optimize-kit" title="Busca en el catálogo oficial Bandai o usa IA para completar búsquedas JP/EN/AR, MSRP y JAN">✨ Optimizar IA</button>
         </div>
+        <div id="kit-catalog-suggestions" class="catalog-ac hidden" role="listbox" aria-label="Sugerencias del catálogo Bandai"></div>
       </label>
       <div class="inline-pair">
         <label>Grado

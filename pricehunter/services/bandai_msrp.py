@@ -21,6 +21,63 @@ HEADERS = {
 }
 
 
+def is_valid_ean13(code: str) -> bool:
+    """Valida el dígito verificador matemático EAN-13 / JAN-13."""
+    c = str(code or "").strip()
+    if len(c) != 13 or not c.isdigit():
+        return False
+    s = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(c[:12]))
+    return (10 - (s % 10)) % 10 == int(c[12])
+
+
+def ean13_check_digit(first12: str) -> str:
+    s = sum(int(ch) * (1 if i % 2 == 0 else 3) for i, ch in enumerate(first12[:12]))
+    return str((10 - (s % 10)) % 10)
+
+
+def extract_jan_code(url: str = "", title: str = "", external_id: str = "") -> str:
+    """Extrae un código JAN-13 japonés/Bandai verificado por EAN-13 desde URL, título o código HLJ (0 HTTP)."""
+    # 1. JAN-13 explícito en URL, título o ID (prefijos Japón 45/49: Bandai Spirits 4573102, Bandai 4549660/4543112, etc.)
+    for src in (url, title, external_id):
+        if not src:
+            continue
+        for m in re.finditer(r"(?<!\d)(4[59]\d{11})(?!\d)", str(src)):
+            if is_valid_ean13(m.group(1)):
+                return m.group(1)
+
+    # 2. Código Bandai de HobbyLink Japan (HLJ): BANH616050 -> 4573102616050, BANS65024 -> 4573102650245
+    for src in (external_id, url):
+        if not src:
+            continue
+        m6 = re.search(r"ban[hs](\d{6})(?!\d)", str(src), re.I)
+        if m6:
+            cand = "4573102" + m6.group(1)
+            if is_valid_ean13(cand):
+                return cand
+        m5 = re.search(r"ban[hs](\d{5})(?!\d)", str(src), re.I)
+        if m5:
+            first12 = "4573102" + m5.group(1)
+            return first12 + ean13_check_digit(first12)
+        m_old6 = re.search(r"ban(\d{6})(?!\d)", str(src), re.I)
+        if m_old6:
+            for prefix in ("4549660", "4543112", "4573102"):
+                cand = prefix + m_old6.group(1)
+                if is_valid_ean13(cand):
+                    return cand
+    return ""
+
+
+def extract_bandai_part_no(title: str = "", url: str = "") -> str:
+    """Extrae el SKU/partNo oficial de 7 dígitos de Bandai (1xxxxxx / 2xxxxxx) de títulos locales (Kinderland/Crossover/ML)."""
+    for src in (title, url):
+        if not src:
+            continue
+        # Excluir dígitos que formen parte de un JAN-13 o URL numérico largo
+        for m in re.finditer(r"(?<!\d)([12]\d{6})(?!\d)", str(src)):
+            return m.group(1)
+    return ""
+
+
 def parse_bandai_item_html(html: str, url: str = "") -> dict[str, Any] | None:
     """Extrae título oficial y precio base MSRP (¥ con impuesto) de una ficha bandai-hobby.net."""
     soup = BeautifulSoup(html, "lxml")
@@ -42,11 +99,13 @@ def parse_bandai_item_html(html: str, url: str = "") -> dict[str, Any] | None:
 
     year_match = re.search(r"(20\d{2}|19\d{2})年", text)
     mold_year = int(year_match.group(1)) if year_match else None
+    jan_code = extract_jan_code(url, html)
 
     return {
         "title": title,
         "msrp_jpy": msrp_jpy,
         "mold_year": mold_year,
+        "jan_code": jan_code,
         "source": "bandai-hobby.net",
         "source_url": url,
     }
@@ -181,10 +240,19 @@ async def lookup_official_msrp(
             except ValueError:
                 continue
             if msrp >= min_expected_msrp:
+                jan_code = extract_jan_code(href, title, code)
+                if not jan_code and href:
+                    try:
+                        detail = await http.get(href, headers={"User-Agent": HEADERS["User-Agent"]})
+                        if detail.status_code == 200:
+                            jan_code = extract_jan_code(href, detail.text[:25000], code)
+                    except Exception:
+                        pass
                 return {
                     "title": title,
                     "msrp_jpy": msrp,
                     "mold_year": None,
+                    "jan_code": jan_code,
                     "source": "bandai_jpy_catalog",
                     "source_url": href,
                 }

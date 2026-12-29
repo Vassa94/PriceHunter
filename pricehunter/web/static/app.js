@@ -1283,10 +1283,11 @@ function renderMarketRows() {
         : "";
       const safeKey = escapeHtml(m.canonical_key);
       const encKey = encodeURIComponent(m.canonical_key);
+      const janPart = m.jan_code ? ` · JAN <code>${escapeHtml(m.jan_code)}</code>` : "";
       return `<tr>
         <td>
           <div class="kit-title">${escapeHtml(m.name)}${wlTag}</div>
-          <div class="kit-meta">Clave: <code>${safeKey}</code> · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
+          <div class="kit-meta">Clave: <code>${safeKey}</code>${janPart} · ${escapeHtml(fmtRelativeTime(m.last_seen_at))}</div>
         </td>
         <td class="market-cov-cell"><span class="badge badge-muted">${escapeHtml(m.grade)}${m.scale && m.scale !== "N/A" ? " " + escapeHtml(m.scale) : ""}</span></td>
         <td class="r market-price-cell">${arCell}</td>
@@ -1452,10 +1453,11 @@ window.addMarketModelToWatchlist = async (canonicalKey) => {
         name: p.official_name || m.name,
         grade: p.grade || (["HG", "RG", "MG", "PG", "SD", "FM", "EG", "30MM"].includes(m.grade) ? m.grade : "OTHER"),
         scale: p.scale || m.scale || "1/144",
-        mold_year: p.mold_year || opt.official_msrp?.mold_year || null,
-        msrp_jpy: opt.official_msrp?.msrp_jpy || 0,
+        mold_year: m.mold_year || p.mold_year || opt.official_msrp?.mold_year || null,
+        msrp_jpy: m.msrp_jpy || opt.official_msrp?.msrp_jpy || 0,
         box_tier: p.box_tier || "medium",
-        queries_jp: p.query_jp ? [p.query_jp] : [],
+        jan_code: m.jan_code || p.jan_code || opt.official_msrp?.jan_code || "",
+        queries_jp: p.query_jp ? [p.query_jp] : (m.name_jp ? [m.name_jp] : []),
         queries_en: p.query_en ? [p.query_en] : [m.name],
         queries_ar: p.query_ar ? [p.query_ar] : [m.name],
         required_keywords: p.required_keywords || [],
@@ -2530,8 +2532,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     f.elements.namedItem("required_keywords").value = (p.required_keywords || []).join(", ");
     f.elements.namedItem("excluded_keywords").value = (p.excluded_keywords || []).join(", ");
     const janField = f.elements.namedItem("jan_code");
-    if (janField && !janField.value.trim() && p.jan_code) {
-      janField.value = p.jan_code;
+    const foundJan = p.jan_code || res.official_msrp?.jan_code || "";
+    if (janField && !janField.value.trim() && foundJan) {
+      janField.value = foundJan;
     }
     const msrpInput = document.getElementById("kit-msrp-input");
     const curMsrp = Number(msrpInput?.value || 0);
@@ -2540,6 +2543,87 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     toast(`Listo (${res.source}${res.tokens_used ? " · " + res.tokens_used + " tok" : " · 0 tok"})`);
   });
+
+  // Autocompletado instantáneo sobre el catálogo maestro Bandai (gunpla_catalog)
+  const kitNameInput = document.getElementById("kit-name-input");
+  const catAcBox = document.getElementById("kit-catalog-suggestions");
+  if (kitNameInput && catAcBox) {
+    let acTimer = null;
+    let acItems = [];
+    const hideAc = () => {
+      catAcBox.classList.add("hidden");
+      catAcBox.innerHTML = "";
+    };
+    const applyCatalogChoice = async (item) => {
+      const f = document.getElementById("form-kit");
+      hideAc();
+      f.elements.namedItem("name").value = item.name_en;
+      if (["HG", "RG", "MG", "PG", "FM", "SD", "30MM", "OTHER"].includes(item.grade)) {
+        f.elements.namedItem("grade").value = item.grade;
+      }
+      if (item.scale && item.scale !== "N/A") f.elements.namedItem("scale").value = item.scale;
+      if (item.mold_year) f.elements.namedItem("mold_year").value = item.mold_year;
+      if (item.box_tier) f.elements.namedItem("box_tier").value = item.box_tier;
+      if (item.name_jp) f.elements.namedItem("queries_jp").value = item.name_jp;
+      f.elements.namedItem("queries_en").value = item.name_en;
+      if (item.query_ar) f.elements.namedItem("queries_ar").value = item.query_ar;
+      const janField = f.elements.namedItem("jan_code");
+      if (janField && item.jan_code) janField.value = item.jan_code;
+      const msrpInput = document.getElementById("kit-msrp-input");
+      if (msrpInput && item.msrp_jpy > 0) msrpInput.value = item.msrp_jpy;
+
+      // Completar MSRP y JAN desde HLJ/Bandai en segundo plano si aún faltan
+      if ((!item.msrp_jpy || !item.jan_code) && item.name_en) {
+        try {
+          const r = await api("/api/msrp/lookup", { method: "POST", body: JSON.stringify({ query: item.name_en }) });
+          if (r && r.found) {
+            if (msrpInput && Number(msrpInput.value || 0) <= 0 && r.msrp_jpy) msrpInput.value = r.msrp_jpy;
+            if (janField && !janField.value.trim() && r.jan_code) janField.value = r.jan_code;
+          }
+        } catch (_) {}
+      }
+    };
+
+    kitNameInput.addEventListener("input", () => {
+      clearTimeout(acTimer);
+      const q = kitNameInput.value.trim();
+      if (q.length < 3) {
+        hideAc();
+        return;
+      }
+      acTimer = setTimeout(async () => {
+        try {
+          const res = await api(`/api/catalog/search?q=${encodeURIComponent(q)}&limit=8`);
+          acItems = res.items || [];
+          if (!acItems.length) {
+            hideAc();
+            return;
+          }
+          catAcBox.innerHTML = acItems
+            .map(
+              (it, idx) => `<button type="button" class="catalog-ac-item" data-ac-idx="${idx}" role="option">
+                <span class="catalog-ac-main">
+                  <span class="catalog-ac-title">${escapeHtml(it.name_en)}</span>
+                  <span class="catalog-ac-sub">${escapeHtml(it.name_jp || "")}${it.part_no ? ` · #${escapeHtml(it.part_no)}` : ""}${it.jan_code ? ` · JAN ${escapeHtml(it.jan_code)}` : ""}</span>
+                </span>
+                <span class="badge badge-muted">${escapeHtml(it.grade)}${it.mold_year ? " · " + it.mold_year : ""}</span>
+              </button>`
+            )
+            .join("");
+          catAcBox.classList.remove("hidden");
+          catAcBox.querySelectorAll(".catalog-ac-item").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const item = acItems[Number(btn.dataset.acIdx)];
+              if (item) applyCatalogChoice(item);
+            });
+          });
+        } catch (_) {
+          hideAc();
+        }
+      }, 180);
+    });
+    document.getElementById("modal-kit")?.addEventListener("close", hideAc);
+  }
 
   document.getElementById("btn-lookup-msrp").addEventListener("click", async () => {
     const f = document.getElementById("form-kit");
@@ -2557,7 +2641,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (res.mold_year && !f.elements.namedItem("mold_year").value) {
         f.elements.namedItem("mold_year").value = res.mold_year;
       }
-      toast(`MSRP oficial encontrado: ${fmtJPY(res.msrp_jpy)} (${res.source})`);
+      const janField = f.elements.namedItem("jan_code");
+      if (janField && !janField.value.trim() && res.jan_code) {
+        janField.value = res.jan_code;
+      }
+      toast(`MSRP oficial encontrado: ${fmtJPY(res.msrp_jpy)}${res.jan_code ? " · JAN " + res.jan_code : ""} (${res.source})`);
     } else {
       toast("No se encontró MSRP automático; podés cargarlo manual o pegar el link de bandai-hobby.net");
     }

@@ -19,7 +19,8 @@ from pricehunter.db.database import Database, utcnow_iso
 from pricehunter.db.models import RawListing
 from pricehunter.services.ai_classifier import AIClassifier
 from pricehunter.services.alert_engine import AlertEngine
-from pricehunter.services.bandai_msrp import lookup_official_msrp
+from pricehunter.services.bandai_msrp import extract_jan_code, lookup_official_msrp
+from pricehunter.services.catalog_service import CatalogService
 from pricehunter.services.fx import fetch_and_store_fx
 from pricehunter.services.landed_cost import calculate_landed_cost
 from pricehunter.services.market_index import MarketIndexService
@@ -34,6 +35,7 @@ class ScanService:
     def __init__(self, db: Database, env_gemini_api_key: str = "") -> None:
         self.db = db
         self.env_gemini_api_key = env_gemini_api_key
+        self.catalog = CatalogService(db)
         self.market_index = MarketIndexService(db)
         self._scan_lock = asyncio.Lock()
         self.scheduler = AsyncIOScheduler()
@@ -635,6 +637,11 @@ class ScanService:
                         return s_id, None, None, 0, False, False
 
                 self.progress["current_kit"] = "Cargando catálogos globales en caché..."
+                if kit_id is None and self.catalog.is_stale(max_age_days=7):
+                    try:
+                        await self.catalog.sync_from_remote(client=client)
+                    except Exception as exc:
+                        logger.debug("No se pudo refrescar catálogo maestro Bandai: %s", exc)
                 prep_results = await asyncio.gather(*[_prepare_store_cache(s) for s in stores])
                 for s_id, catalog, err_msg, reqs, is_complete, is_blocked in prep_results:
                     stores_queried += reqs
@@ -822,6 +829,16 @@ class ScanService:
                             price_ars_base=breakdown.price_ars_base,
                             price_ars_landed=breakdown.price_ars_landed,
                         )
+                        # Auto-completar JAN-13 en la Watchlist si el kit no tenía y una publicación válida lo trae
+                        if ev.is_match and ev.is_authentic_bandai and not (kit.get("jan_code") or "").strip():
+                            det_jan = extract_jan_code(raw.url, raw.title, raw.external_id)
+                            if det_jan:
+                                kit["jan_code"] = det_jan
+                                with self.db.connect() as conn:
+                                    conn.execute(
+                                        "UPDATE kits SET jan_code = ? WHERE id = ? AND (jan_code IS NULL OR jan_code = '')",
+                                        (det_jan, int(kit["id"])),
+                                    )
 
                     for s_id, is_authoritative in ok_store_complete.items():
                         self._deactivate_missing(

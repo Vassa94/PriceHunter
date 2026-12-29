@@ -102,6 +102,16 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
         if not cfg.disable_scheduler:
             scanner.start_scheduler()
             logger.info("Scheduler PriceHunter iniciado. Próximas corridas: %s", scanner.next_runs())
+            if scanner.catalog.count() == 0:
+                async def _bootstrap_catalog():
+                    try:
+                        await scanner.catalog.sync_from_remote()
+                        recan2 = scanner.market_index.recanonicalize_all()
+                        logger.info("Catálogo maestro Bandai listo al arranque (%d ofertas re-enlazadas)", recan2)
+                    except Exception as exc:
+                        logger.debug("No se pudo inicializar catálogo maestro al arranque: %s", exc)
+
+                asyncio.create_task(_bootstrap_catalog())
         yield
         scanner.stop_scheduler()
 
@@ -1049,22 +1059,55 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     @app.post("/api/msrp/lookup")
     async def api_msrp_lookup(req: MsrpLookupRequest):
+        from pricehunter.services.market_index import canonicalize_title
+
         res = await lookup_official_msrp(req.query)
         if not res:
             return {"found": False, "message": "No se encontró MSRP oficial para esa consulta."}
+        ck, _, _, _ = canonicalize_title(res.get("title") or req.query)
+        scanner.catalog.enrich_entry(
+            canonical_key=ck,
+            jan_code=str(res.get("jan_code") or ""),
+            msrp_jpy=int(res.get("msrp_jpy") or 0),
+        )
         return {"found": True, **res}
 
     @app.post("/api/ai/optimize-query")
     async def api_optimize_query(req: MsrpLookupRequest):
+        from pricehunter.services.market_index import canonicalize_title
+
         clf = AIClassifier(db, env_api_key=cfg.env_gemini_api_key)
         plan, source = await clf.optimize_search_queries_async(req.query)
         msrp = await lookup_official_msrp(plan.query_en)
+        if msrp:
+            if not plan.jan_code and msrp.get("jan_code"):
+                plan.jan_code = str(msrp["jan_code"])
+            ck, _, _, _ = canonicalize_title(plan.official_name or plan.query_en, grade_hint=plan.grade)
+            scanner.catalog.enrich_entry(
+                canonical_key=ck,
+                jan_code=str(msrp.get("jan_code") or plan.jan_code or ""),
+                msrp_jpy=int(msrp.get("msrp_jpy") or 0),
+            )
         return {
             "plan": plan.model_dump(),
             "source": source,
             "official_msrp": msrp,
             "tokens_used": clf.tokens_used_in_run,
         }
+
+    @app.get("/api/catalog/status")
+    async def api_catalog_status():
+        return scanner.catalog.get_status()
+
+    @app.get("/api/catalog/search")
+    async def api_catalog_search(q: str = Query(default=""), limit: int = Query(default=12, ge=1, le=30)):
+        return {"items": scanner.catalog.search(q, limit=limit)}
+
+    @app.post("/api/catalog/sync")
+    async def api_catalog_sync():
+        res = await scanner.catalog.sync_from_remote()
+        recan = scanner.market_index.recanonicalize_all()
+        return {**res, "recanonicalized": recan, "status": scanner.catalog.get_status()}
 
     @app.post("/api/discover")
     async def api_discover(req: DiscoverRequest):
@@ -1098,6 +1141,11 @@ def create_app(config: RuntimeConfig | None = None) -> FastAPI:
 
     @app.post("/api/market/backfill")
     async def api_market_backfill():
+        if scanner.catalog.count() == 0:
+            try:
+                await scanner.catalog.sync_from_remote()
+            except Exception as exc:
+                logger.debug("No se pudo sincronizar catálogo maestro durante backfill: %s", exc)
         res = scanner.market_index.backfill_from_caches()
         clf = AIClassifier(db, env_api_key=cfg.env_gemini_api_key)
         tr = await clf.translate_japanese_market_offers_async(max_batches=12, batch_size=35)

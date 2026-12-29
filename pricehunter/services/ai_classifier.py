@@ -611,6 +611,47 @@ class AIClassifier:
             return heuristic_query_plan(kit_name), "heuristic"
         cache_key = f"v2:{key}"
 
+        # 0. Si el kit existe en nuestro catálogo maestro Bandai (2.779 kits oficiales), usar su ficha real (0 tokens IA, cero alucinaciones de katakana)
+        try:
+            from pricehunter.services.catalog_service import CatalogService
+            from pricehunter.services.market_index import canonicalize_title
+
+            q_ck, _, q_g, _ = canonicalize_title(kit_name)
+            cat_svc = CatalogService(self.db)
+            cat_hits = cat_svc.search(kit_name, limit=5)
+            exact_cat = next(
+                (c for c in cat_hits if c["canonical_key"] == q_ck and (q_g == "OTHER" or c["grade"] == q_g)),
+                None,
+            )
+            if exact_cat is not None and exact_cat.get("name_jp"):
+                g_up = exact_cat["grade"]
+                other_grades = [x for x in ("hg", "rg", "mg", "pg", "sd", "eg") if x != g_up.lower()]
+                if g_up == "RG":
+                    other_grades.append("1/100")
+                elif g_up == "MG":
+                    other_grades.append("1/144")
+                other_grades.extend(["decal", "metal parts"])
+                req_toks = [t for t in q_ck.split("|")[1:] if len(t) >= 2 and t != "jp"][:3]
+                if g_up != "OTHER" and g_up.lower() not in req_toks:
+                    req_toks.append(g_up.lower())
+                cat_plan = QueryPlan(
+                    official_name=exact_cat["name_en"],
+                    mold_year=exact_cat.get("mold_year"),
+                    selection_reason=f"Catálogo oficial Bandai ({exact_cat.get('mold_year') or 'Bandai'} · #{exact_cat.get('part_no') or exact_cat['source_id']})",
+                    query_jp=exact_cat["name_jp"],
+                    query_en=exact_cat["name_en"],
+                    query_ar=exact_cat["query_ar"],
+                    grade=g_up if g_up in ("HG", "RG", "MG", "PG", "FM", "SD", "EG", "30MM") else "OTHER",
+                    scale=exact_cat["scale"],
+                    box_tier=exact_cat["box_tier"],
+                    jan_code=exact_cat.get("jan_code") or "",
+                    required_keywords=req_toks[:4],
+                    excluded_keywords=other_grades[:8],
+                )
+                return cat_plan, "catalog_bandai"
+        except Exception:
+            pass
+
         with self.db.connect() as conn:
             row = conn.execute("SELECT result_json, model_used FROM ai_query_cache WHERE query_key = ?", (cache_key,)).fetchone()
         if row:

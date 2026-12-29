@@ -12,6 +12,7 @@ from typing import Any
 from pricehunter.connectors.ar_stores import MercadoLibreARConnector
 from pricehunter.db.database import Database, utcnow_iso
 from pricehunter.db.models import RawListing
+from pricehunter.services.bandai_msrp import extract_jan_code, is_valid_ean13
 
 logger = logging.getLogger(__name__)
 
@@ -518,12 +519,19 @@ class MarketIndexService:
             snapshots = 0
             seen_ext_ids: list[str] = []
 
+            from pricehunter.services.catalog_service import CatalogService
+
+            catalog_svc = CatalogService(self.db)
+            catalog_res = catalog_svc.load_resolver()
+            jans_to_enrich: list[tuple[str, str, str]] = []
+
             for item in items:
                 if not item.title or item.price_original <= 0:
                     continue
                 ext_id = str(item.external_id)
                 seen_ext_ids.append(ext_id)
                 ars_base = self._to_ars_base(item.price_original, item.currency, fx_eff)
+                item_jan = extract_jan_code(item.url, item.title, ext_id)
 
                 ident = ident_by_ext.get(ext_id)
                 from pricehunter.services.ai_classifier import detect_multipack
@@ -591,8 +599,24 @@ class MarketIndexService:
                     if matched_wl:
                         ck, cname, grade, scale = matched_wl
                     else:
-                        # Tier 3: normalizador determinístico Gunpla/Plamo (0 tokens IA)
-                        ck, cname, grade, scale = canonicalize_title(item.title)
+                        # Tier 2.5: Catálogo maestro Bandai (partNo 7 dígitos, JAN-13, nameJp exacto o canonical_key — 0 IA)
+                        cat_hit, _cat_src = (
+                            catalog_res.resolve(item.title, url=item.url, external_id=ext_id, jan_code=item_jan)
+                            if is_valid and not catalog_res.empty
+                            else (None, "")
+                        )
+                        if cat_hit is not None:
+                            ck = str(cat_hit["canonical_key"])
+                            cname = str(cat_hit["name_en"])
+                            grade = str(cat_hit["grade"] or "OTHER")
+                            scale = str(cat_hit["scale"] or "N/A")
+                            if not item_jan and cat_hit.get("jan_code"):
+                                item_jan = str(cat_hit["jan_code"])
+                            elif item_jan and not cat_hit.get("jan_code"):
+                                jans_to_enrich.append((ck, str(cat_hit.get("part_no") or ""), item_jan))
+                        else:
+                            # Tier 3: normalizador determinístico Gunpla/Plamo (0 tokens IA)
+                            ck, cname, grade, scale = canonicalize_title(item.title)
                         # Piso mínimo anti-bootleg en ML AR para grados RG/MG/PG sin kit en Watchlist
                         if store_slug == "mercadolibre_ar":
                             if grade == "RG" and ars_base < 55000:
@@ -601,6 +625,11 @@ class MarketIndexService:
                                 is_valid = False
                             elif grade == "PG" and ars_base < 180000:
                                 is_valid = False
+
+                if is_valid and item_jan and not catalog_res.empty:
+                    cat_ck_hit = catalog_res.by_canonical.get(ck)
+                    if cat_ck_hit and not cat_ck_hit.get("jan_code"):
+                        jans_to_enrich.append((ck, str(cat_ck_hit.get("part_no") or ""), item_jan))
 
                 prev = existing_by_ext.get(ext_id)
                 price_changed = False
@@ -624,8 +653,8 @@ class MarketIndexService:
                         store_id, external_id, canonical_key, canonical_name, grade, scale,
                         title, url, proxy_url, image_url, seller_name,
                         price_original, currency, price_ars_base, prev_price_ars,
-                        in_stock, is_valid, first_seen_at, last_seen_at, last_price_change_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        in_stock, is_valid, jan_code, first_seen_at, last_seen_at, last_price_change_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(store_id, external_id) DO UPDATE SET
                         canonical_key = excluded.canonical_key,
                         canonical_name = CASE
@@ -645,6 +674,7 @@ class MarketIndexService:
                         prev_price_ars = CASE WHEN excluded.prev_price_ars IS NOT NULL THEN excluded.prev_price_ars ELSE market_offers.prev_price_ars END,
                         in_stock = excluded.in_stock,
                         is_valid = excluded.is_valid,
+                        jan_code = CASE WHEN excluded.jan_code != '' THEN excluded.jan_code ELSE market_offers.jan_code END,
                         last_seen_at = excluded.last_seen_at,
                         last_price_change_at = CASE WHEN excluded.last_price_change_at IS NOT NULL THEN excluded.last_price_change_at ELSE market_offers.last_price_change_at END
                     """,
@@ -666,6 +696,7 @@ class MarketIndexService:
                         prev_price_to_store,
                         int(item.in_stock),
                         int(is_valid),
+                        item_jan,
                         now,
                         now,
                         last_change_at,
@@ -714,6 +745,10 @@ class MarketIndexService:
                     "UPDATE market_offers SET in_stock = 0 WHERE store_id = ? AND in_stock = 1 AND last_seen_at < ?",
                     (store_id, cutoff),
                 )
+
+        # Persistir JAN-13 descubiertos en el catálogo maestro (fuera del lock principal)
+        for e_ck, e_pno, e_jan in jans_to_enrich:
+            catalog_svc.enrich_entry(canonical_key=e_ck, part_no=e_pno, jan_code=e_jan)
 
         return {"upserted": upserted, "snapshots": snapshots}
 
@@ -809,9 +844,12 @@ class MarketIndexService:
         return {"upserted": total_upserted, "snapshots": total_snapshots}
 
     def recanonicalize_all(self) -> int:
-        """Re-estandariza claves canónicas y filtro de ruido en market_offers + market_price_history (0 HTTP)."""
+        """Re-estandariza claves canónicas, JAN-13 y filtro de ruido en market_offers + market_price_history (0 HTTP)."""
         from pricehunter.services.ai_classifier import detect_multipack
+        from pricehunter.services.catalog_service import CatalogService
 
+        catalog_svc = CatalogService(self.db)
+        catalog_res = catalog_svc.load_resolver()
         updated = 0
         with self.db.connect() as conn:
             ident_map = {
@@ -834,7 +872,8 @@ class MarketIndexService:
             }
             rows = conn.execute(
                 """
-                SELECT o.id, o.external_id, o.title, o.canonical_key, o.canonical_name, o.grade, o.scale, o.is_valid, s.slug AS store_slug
+                SELECT o.id, o.external_id, o.title, o.url, o.canonical_key, o.canonical_name,
+                       o.grade, o.scale, o.is_valid, o.jan_code, s.slug AS store_slug
                 FROM market_offers o
                 JOIN stores s ON s.id = o.store_id
                 """
@@ -845,7 +884,12 @@ class MarketIndexService:
             }
             for r in rows:
                 title_str = str(r["title"] or "")
-                ident = ident_map.get((str(r["store_slug"]), str(r["external_id"])))
+                url_str = str(r["url"] or "")
+                ext_str = str(r["external_id"] or "")
+                cur_jan = str(r["jan_code"] or "").strip()
+                new_jan = cur_jan if is_valid_ean13(cur_jan) else extract_jan_code(url_str, title_str, ext_str)
+
+                ident = ident_map.get((str(r["store_slug"]), ext_str))
                 if ident:
                     if ident[0]:
                         new_ck, clean_disp, new_grade, new_scale = canonicalize_title(ident[0], grade_hint=ident[1])
@@ -854,25 +898,38 @@ class MarketIndexService:
                         new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
                     new_valid = int(ident[2] and (not is_accessory_or_tool(title_str)) and (not detect_multipack(title_str)))
                 else:
-                    new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
-                    if new_ck in wl_keys:
-                        new_name = wl_keys[new_ck]
-                    # Conservar descartes previos (ej. piso anti-bootleg ML) y aplicar nuevos filtros de figuras/accesorios
                     new_valid = int(
                         bool(r["is_valid"])
                         and (not is_accessory_or_tool(title_str))
                         and (not detect_multipack(title_str))
                     )
+                    cat_hit, _ = (
+                        catalog_res.resolve(title_str, url=url_str, external_id=ext_str, jan_code=new_jan)
+                        if new_valid and not catalog_res.empty
+                        else (None, "")
+                    )
+                    if cat_hit is not None:
+                        new_ck = str(cat_hit["canonical_key"])
+                        new_name = wl_keys.get(new_ck) or str(cat_hit["name_en"])
+                        new_grade = str(cat_hit["grade"] or "OTHER")
+                        new_scale = str(cat_hit["scale"] or "N/A")
+                        if not new_jan and cat_hit.get("jan_code"):
+                            new_jan = str(cat_hit["jan_code"])
+                    else:
+                        new_ck, new_name, new_grade, new_scale = canonicalize_title(title_str)
+                        if new_ck in wl_keys:
+                            new_name = wl_keys[new_ck]
                 if (
                     new_ck != r["canonical_key"]
                     or new_name[:120] != r["canonical_name"]
                     or new_grade != r["grade"]
                     or new_scale != r["scale"]
                     or new_valid != int(r["is_valid"])
+                    or new_jan != cur_jan
                 ):
                     conn.execute(
-                        "UPDATE market_offers SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ?, is_valid = ? WHERE id = ?",
-                        (new_ck, new_name[:120], new_grade, new_scale, new_valid, int(r["id"])),
+                        "UPDATE market_offers SET canonical_key = ?, canonical_name = ?, grade = ?, scale = ?, is_valid = ?, jan_code = ? WHERE id = ?",
+                        (new_ck, new_name[:120], new_grade, new_scale, new_valid, new_jan, int(r["id"])),
                     )
                     conn.execute(
                         "UPDATE market_price_history SET canonical_key = ? WHERE offer_id = ?",
@@ -897,6 +954,8 @@ class MarketIndexService:
                 (cutoff, cutoff),
             )
             updated += cur_exp.rowcount
+        if not catalog_res.empty:
+            catalog_svc.backfill_jans_and_msrp_from_db()
         return updated
 
     def list_grouped(
@@ -927,12 +986,19 @@ class MarketIndexService:
                 canonicalize_title(str(r["name"]), grade_hint=str(r["grade"] or ""))[0]: int(r["id"])
                 for r in conn.execute("SELECT id, name, grade FROM kits").fetchall()
             }
+            cat_meta = {
+                str(r["canonical_key"]): dict(r)
+                for r in conn.execute(
+                    "SELECT canonical_key, jan_code, part_no, mold_year, msrp_jpy, name_jp FROM gunpla_catalog WHERE canonical_key != ''"
+                ).fetchall()
+            }
 
         groups: dict[str, dict[str, Any]] = {}
         for r in rows:
             if only_in_stock and not r["in_stock"]:
                 continue
             ck = str(r["canonical_key"])
+            cm = cat_meta.get(ck) or {}
             g = groups.get(ck)
             if g is None:
                 g = {
@@ -941,6 +1007,11 @@ class MarketIndexService:
                     "grade": r["grade"] or "OTHER",
                     "scale": r["scale"] or "N/A",
                     "image_url": r["image_url"] or "",
+                    "jan_code": str(r.get("jan_code") or "") or str(cm.get("jan_code") or ""),
+                    "part_no": str(cm.get("part_no") or ""),
+                    "mold_year": cm.get("mold_year"),
+                    "msrp_jpy": int(cm.get("msrp_jpy") or 0),
+                    "name_jp": str(cm.get("name_jp") or ""),
                     "watchlist_kit_id": wl_names.get(ck),
                     "offers": [],
                     "best_ar": None,
@@ -955,6 +1026,8 @@ class MarketIndexService:
             # Preferir siempre un nombre limpio sin caracteres japoneses (CJK) si alguna oferta del grupo lo tiene
             if has_cjk(g["name"]) and r["canonical_name"] and not has_cjk(r["canonical_name"]):
                 g["name"] = r["canonical_name"]
+            if not g["jan_code"] and r.get("jan_code"):
+                g["jan_code"] = str(r["jan_code"])
             if not g["image_url"] and r["image_url"]:
                 g["image_url"] = r["image_url"]
             if g["grade"] == "OTHER" and r["grade"] and r["grade"] != "OTHER":
