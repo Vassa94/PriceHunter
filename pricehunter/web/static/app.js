@@ -3198,4 +3198,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadOverview();
   await loadSettingsForms();
   await populateSimulatorSources();
+
+  // Auto-refresco liviano del Radar y Alertas recientes (cada 60s y al volver a la pestaña) sin recargar la página
+  let lastOverviewRefreshAt = Date.now();
+  const maybeRefreshOverview = () => {
+    if (document.visibilityState !== "visible") return;
+    if (window.__scanPoll) return; // ya está haciendo polling cada 2s durante un escaneo
+    if (document.querySelector("dialog[open]")) return;
+    const radarTab = document.getElementById("tab-radar");
+    if (!radarTab || !radarTab.classList.contains("active")) return;
+    lastOverviewRefreshAt = Date.now();
+    loadOverview().catch(() => {});
+  };
+  setInterval(maybeRefreshOverview, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastOverviewRefreshAt > 30000) {
+      maybeRefreshOverview();
+    }
+  });
 });

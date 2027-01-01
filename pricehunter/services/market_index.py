@@ -116,7 +116,7 @@ _NOISE_PATTERNS = (
     "metal parts", "etching", "エッチング", "led unit", "solo caja", "manual",
     "alternativo", "generico", "imitacion", "bootleg", "daban", "tipo bandai",
     "estilo bandai", "sin caja", "replica", "gao gao", "dragon momoko",
-    "robot damashii", "metal robot", "metal build", "gundam universe",
+    "robot damashii", "robot spirits", "metal robot", "metal build", "gundam universe", "gundam infinity",
     "fix figuration", "g.f.f.m.c", "hcm pro", "nxedge", "chogokin",
     "gashapon", "tamashii nations", "s.h.figuarts", "figuarts", "banpresto",
     "vibration stars", "warhammer", "games workshop", "funko", "nendoroid",
