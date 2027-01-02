@@ -386,7 +386,16 @@ class Database:
                 "DELETE FROM listing_identities WHERE is_authentic_official = 0 AND condition = 'unknown' AND source LIKE '%:vision'"
             )
             conn.execute(
-                "DELETE FROM ai_cache WHERE model_used = 'heuristic' OR lower(reason) LIKE '%no existe%' OR (is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%'))"
+                """
+                DELETE FROM ai_cache
+                WHERE model_used = 'heuristic'
+                   OR lower(reason) LIKE '%no existe%'
+                   OR lower(reason) LIKE '%no tiene lanzamiento%'
+                   OR lower(reason) LIKE '%no fue lanzado%'
+                   OR lower(reason) LIKE '%does not exist%'
+                   OR lower(reason) LIKE '%not released%'
+                   OR (is_authentic_bandai = 0 AND (lower(reason) LIKE '%borros%' OR lower(reason) LIKE '%sin caja visible%'))
+                """
             )
             # 3) Desactivar bundles múltiples viejos ((x2), 2個セット) y sets de efectos/figuras HCM Pro que se hayan colado en kits estándar
             conn.execute(

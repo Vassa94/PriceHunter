@@ -1209,10 +1209,18 @@ class AIClassifier:
             parsed = CompactBatchResponse.model_validate_json(text)
             valid_c = {"new_unbuilt", "opened_unbuilt", "built", "junk_parts", "accessory_only", "unknown"}
             valid_s = {"official_shop", "retail_store", "private_reseller", "unknown"}
+            non_exist_re = re.compile(
+                r"no\s+existe|no\s+tiene\s+lanzamiento|no\s+fue\s+lanzado|no\s+sali[oó]|no\s+hay\s+(?:un\s+)?lanzamiento|"
+                r"does\s+not\s+exist|doesn['’]?t\s+exist|not\s+released|never\s+released|no\s+official\s+(?:mg|rg|hg|pg)\s+release",
+                re.I,
+            )
             out: dict[int, ListingEvaluation] = {}
             vision_flags: dict[int, bool] = {}
             ident_map: dict[int, tuple[str, str]] = {}
             for item in parsed.v:
+                if (not item.m) and non_exist_re.search(item.r or ""):
+                    logger.debug("Descartando alucinación de corte de entrenamiento Gemini (%s): %s", kit.get("name"), item.r)
+                    continue
                 out[item.i] = ListingEvaluation(
                     is_match=item.m,
                     is_authentic_bandai=item.b,

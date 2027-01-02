@@ -30,7 +30,7 @@ from pricehunter.connectors.jp_stores import (
     SurugayaJPConnector,
 )
 from pricehunter.db.database import Database
-from pricehunter.db.models import RawListing
+from pricehunter.db.models import ListingEvaluation, RawListing
 from pricehunter.db.seed import seed_initial_data
 from pricehunter.services.ai_classifier import AIClassifier, heuristic_evaluate
 
@@ -1901,17 +1901,61 @@ def test_bandai_master_catalog_linking_jan_enrichment_and_0_token_optimize(tmp_p
     assert plan.mold_year == 2025
     assert plan.grade == "MG"
 
+    # 5. Guardia contra alucinaciones de corte de entrenamiento ("no tiene lanzamiento MG oficial")
+    db.set_setting("ai", {"enabled": True, "api_key": "fake-key", "model": "gemini-3.5-flash-lite"})
+    kit_bl = {
+        "id": 99,
+        "name": "MG 1/100 Gundam Barbatos Lupus",
+        "grade": "MG",
+        "scale": "1/100",
+        "required_keywords": ["barbatos", "lupus", "mg"],
+        "excluded_keywords": ["1/144", "hg", "rex"],
+    }
+    hadouken_item = RawListing(
+        external_id="had-bl",
+        title="Bandai Hobby - Mobile Suit Gundam: Iron-Blooded Orphans - MG 1/100 Gundam Barbatos Lupus Model Kit",
+        url="https://hadouken.com.ar/mg-barbatos-lupus",
+        price_original=330000.0,
+        currency="ARS",
+        seller_name="Hadouken (AR)",
+        in_stock=True,
+    )
+    hallucinated_resp = json.dumps(
+        {
+            "v": [
+                {
+                    "i": 0,
+                    "m": False,
+                    "b": True,
+                    "c": "new_unbuilt",
+                    "s": "retail_store",
+                    "r": "Barbatos Lupus no tiene lanzamiento MG oficial de Bandai",
+                    "img": False,
+                    "k": "",
+                    "g": "",
+                }
+            ]
+        }
+    )
+    with patch.object(AIClassifier, "_invoke_with_fallback", return_value=(hallucinated_resp, "gemini-3.5-flash-lite")):
+        out_map, _, _, _ = clf._call_gemini_compact_batch(
+            kit_bl,
+            [(0, {"region": "AR", "slug": "hadouken_ar"}, hadouken_item, "h1", ListingEvaluation(is_match=True, is_authentic_bandai=True, condition="new_unbuilt", seller_type="retail_store", confidence=0.85, reason="ok"))],
+            {"api_key": "fake-key", "model": "gemini-3.5-flash-lite"},
+        )
+    assert 0 not in out_map
 
-
-
-
-
-
-
-
-
-
-
-
+    # 6. Auto-higiene de init_schema purga rechazos alucinados previos en ai_cache
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO ai_cache (cache_hash, kit_id, is_match, is_authentic_bandai, condition, seller_type, confidence, reason, model_used, created_at)
+            VALUES ('hal-key', 99, 0, 1, 'new_unbuilt', 'retail_store', 0.95, 'Barbatos Lupus no tiene lanzamiento MG oficial de Bandai', 'gemini-3.5-flash-lite', '2026-12-30T00:00:00Z')
+            """
+        )
+    db.init_schema()
+    with db.connect() as conn:
+        row = conn.execute("SELECT 1 FROM ai_cache WHERE cache_hash = 'hal-key'").fetchone()
+    assert row is None
 
 
